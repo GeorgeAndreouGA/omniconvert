@@ -313,7 +313,7 @@ To regenerate the coverage report:
 
 ```bash
 docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp --tmpfs /tmp:mode=1777 \
-    -v "$PWD/tests/fixtures:/fx:ro" -v "$PWD/tests/out:/out" omniconvert-worker:1.2.0 \
+    -v "$PWD/tests/fixtures:/fx:ro" -v "$PWD/tests/out:/out" omniconvert-worker:1.3.0 \
     /opt/py/bin/python /fx/make_fixtures.py /out
 PYTHONPATH=. python scripts/coverage.py --samples tests/out              # a sample, in about half an hour
 PYTHONPATH=. python scripts/coverage.py --samples tests/out --all --state state.jsonl --pairs pairs.json
