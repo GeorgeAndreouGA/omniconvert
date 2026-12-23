@@ -44,6 +44,12 @@ The catalog lists 915 formats. Every conversion it offers from 165 test files wa
 
 Video encoding is software-only, because hardware encoding would need device access in the container. Expect it to be slow on a Pi 4. Raise `JOB_TIMEOUT_SECONDS` if long videos get stopped.
 
+### PDF to Word
+
+A PDF holds letters at positions, not paragraphs. `worker/pdfword` works the structure back out and writes ordinary Word text: paragraphs, headings, numbered and bulleted lists, tables, headers and footers with page numbers, and pictures in line. Nothing is placed in floating text boxes, so it edits like any other document. ODT and RTF are made from that Word file.
+
+It favours editing over an exact copy of the page. Columns are read one after another, tables that stood side by side are stacked, charts and drawings become pictures, and a scanned page stays a picture because no text is read out of it.
+
 ## Install on the Pi
 
 You need Docker 28 or newer with Compose v2, the nginx you already run, and about 15 GB free to build the images (they end up at about 6.7 GB). Use 64-bit Raspberry Pi OS or Debian. Nothing here needs `sudo` except your nginx, and possibly one kernel setting.
@@ -277,7 +283,7 @@ To move to a newer base image altogether, update the digests in the Dockerfiles 
 
 ```bash
 # Unit tests, on any machine:
-python -m venv .venv && .venv/bin/pip install fastapi uvicorn pydantic pytest httpx
+python -m venv .venv && .venv/bin/pip install fastapi uvicorn pydantic pytest httpx pypdfium2 pillow
 PYTHONPATH=. .venv/bin/pytest tests/unit
 
 # Against the running service, started with ALLOWED_IPS=203.0.113.0/24,127.0.0.1 and RETENTION_MINUTES=120
@@ -329,6 +335,7 @@ worker/main.py                    the supervisor: runs one job at a time, parses
 worker/init.py                    PID 1: converters can't attach to it, and it ends the container if the link breaks
 worker/sandbox_exec.py            applies limits and Landlock, then becomes the converter
 worker/engines/                   what each tool can do, and the exact command that does it
+worker/pdfword/                   PDF to Word, as editable text
 worker/tools/                     small helpers that run inside the sandbox
 shared/router.py                  finds the route between two formats, keeping each file to its own kind
 ui/page.html                      the whole interface, in one file
@@ -336,5 +343,7 @@ scripts/                          permissions, preflight, hardening check, scan,
 ```
 
 ## Credits
+
+PDF to Word follows the approach of the PDF import in [Agora Office](https://github.com/GeorgeAndreouGA/agora-office) and reads PDFs with PDFium.
 
 Built on FFmpeg, ImageMagick, libvips, LibreOffice, pandoc, Calibre, Ghostscript, Poppler, Inkscape, GDAL, Assimp, Open Babel, LibreDWG, Apache Tika, ExifTool, Tesseract and many others, under their own licenses. Several are GPL, so the worker image as a whole is subject to their terms when you distribute it. The IBM Plex Sans font is under the SIL Open Font License.

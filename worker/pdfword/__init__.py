@@ -1,0 +1,60 @@
+"""PDF to Word as flowing, editable text.
+
+LibreOffice's PDF import keeps the look of each page by putting every line in an invisible, floating
+text box, which Word and other editors can't edit properly. This rebuilds the document instead:
+extract (PDFium) -> layout (paragraphs, headings, lists, tables) -> docx.
+
+Runs inside the sandbox, started by worker/tools/pdf_to_word.py.
+"""
+
+from __future__ import annotations
+
+import hashlib
+
+from worker.pdfword import extract, regions
+from worker.pdfword.docx import write_docx
+from worker.pdfword.layout import layout
+from worker.pdfword.model import Picture
+
+MAX_DRAWINGS = 200
+
+
+class NothingToConvert(Exception):
+    pass
+
+
+def _within(x, y, box) -> bool:
+    return box[0] <= x <= box[2] and box[1] <= y <= box[3]
+
+
+def convert(source, target) -> None:
+    pdf = extract.open_pdf(source)
+    pages, title = extract.extract(pdf)
+    tables, drawings = [], 0
+    for number, page in enumerate(pages):
+        page_tables = regions.find_tables(page)
+        for box in regions.find_drawings(page, page_tables):
+            if drawings >= MAX_DRAWINGS:
+                break
+            box = (max(0, box[0]), max(0, box[1]), min(page.width, box[2]), min(page.height, box[3]))
+            if box[2] - box[0] < 8 or box[3] - box[1] < 8:
+                continue
+            drawings += 1
+            data, ext = extract.render_region(pdf, number, box, page.width)
+            # Its words and pictures are part of the drawing now.
+            page.items = [i for i in page.items if not _within(i.x + i.width / 2, i.baseline - 0.3 * i.size, box)]
+            page.images = [p for p in page.images if not _within(p.x + p.width / 2, p.top + p.height / 2, box)]
+            page.images.append(Picture(box[0], box[1], box[2] - box[0], box[3] - box[1], data, ext,
+                                       hashlib.sha1(data).hexdigest()[:16]))
+        regions.take_bullets(page)
+        regions.mark_underlines(page)
+        if not page_tables:
+            sheet = regions.sheet_grid(page)
+            page_tables = [sheet] if sheet else []
+        tables.append(page_tables)
+    if not any(page.items or page.images for page in pages):
+        raise NothingToConvert
+    document = layout(pages, tables, title)
+    if not (document.blocks or document.header or document.footer):
+        raise NothingToConvert
+    write_docx(document, target)

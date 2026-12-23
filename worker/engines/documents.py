@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import importlib.util
+import shutil
 import subprocess
 
-from worker.engines.base import SYS_PY, TOOLS, Engine, Simple, group
+from worker.engines.base import PY, SYS_PY, TOOLS, Engine, Simple, group
 
 WRITER_IN = ["doc", "dot", "docx", "docm", "dotx", "odt", "ott", "fodt", "rtf", "wpd", "wps", "lwp", "abw", "hwp", "pages", "sxw", "txt", "html", "mw", "cwk", "wri"]
 CALC_IN = ["xls", "xlsx", "xlsm", "xlsb", "xltx", "ods", "fods", "csv", "tsv", "dif", "slk", "dbf", "wk1", "numbers", "sxc", "qpw"]
@@ -38,6 +40,13 @@ _LO_TARGET = {
 }
 
 
+def _soffice(step) -> list[str]:
+    return [
+        "soffice", f"-env:UserInstallation=file://{step.work}/lo",
+        "--headless", "--nologo", "--nodefault", "--nolockcheck", "--norestore", "--nofirststartwizard",
+    ]
+
+
 class LibreOffice(Engine):
     name = "LibreOffice"
     binary = "soffice"
@@ -50,8 +59,6 @@ class LibreOffice(Engine):
             group(self.name, db.ids(CALC_IN), db.ids(CALC_OUT), "lossy", priority=0.2),
             group(self.name, db.ids(IMPRESS_IN), db.ids(IMPRESS_OUT), "lossy", priority=0.2),
             group(self.name, db.ids(DRAW_IN), db.ids(DRAW_OUT), "lossy", priority=0.2),
-            # PDF opened through its Writer import, for editing. The layout rarely survives intact.
-            group(self.name, db.ids(["pdf"]), db.ids(["docx", "odt", "rtf"]), "lossy", priority=0.2),
         ]
 
     def prepare(self, step):
@@ -63,19 +70,47 @@ class LibreOffice(Engine):
         return {"SAL_USE_VCLPLUGIN": "svp"}
 
     def commands(self, step):
-        argv = [
-            "soffice", f"-env:UserInstallation=file://{step.work}/lo",
-            "--headless", "--nologo", "--nodefault", "--nolockcheck", "--norestore", "--nofirststartwizard",
-        ]
-        if step.src_fmt == "pdf":
-            argv.append("--infilter=writer_pdf_import")
-        elif step.src_fmt == "html":
+        argv = _soffice(step)
+        if step.src_fmt == "html":
             # Otherwise it opens as a web document, which can't be saved as most office formats.
             argv.append("--infilter=HTML (StarWriter)")
         elif step.src_fmt == "txt":
             argv.append("--infilter=Text (encoded):UTF8")
         argv += ["--convert-to", _LO_TARGET.get(step.dst_fmt, step.out_ext), "--outdir", str(step.out), str(step.src)]
         return [argv]
+
+
+class PdfReflow(Engine):
+    """PDF to an editable document: flowing paragraphs, lists and tables (worker/pdfword).
+
+    Not LibreOffice's PDF import, which keeps the look of a page by putting every line in an
+    invisible floating text box that Word and other editors can't edit properly.
+    """
+
+    name = "PDF reflow"
+    # For the LibreOffice step that turns the result into odt or rtf.
+    extra_rules = LibreOffice.extra_rules
+
+    def available(self):
+        return all(importlib.util.find_spec(module) for module in ("pypdfium2", "PIL"))
+
+    def describe(self, db):
+        writes = ["docx", "odt", "rtf"] if shutil.which("soffice") else ["docx"]
+        # Ahead of the other PDF readers that make these, whose priority is higher.
+        return [group(self.name, db.ids(["pdf"]), db.ids(writes), "lossy", priority=0.2)]
+
+    def prepare(self, step):
+        LibreOffice().prepare(step)
+
+    def env(self, step):
+        return LibreOffice().env(step)
+
+    def commands(self, step):
+        docx = step.output if step.dst_fmt == "docx" else step.work / "output.docx"
+        commands = [[PY, "-I", f"{TOOLS}/pdf_to_word.py", str(step.src), str(docx)]]
+        if step.dst_fmt != "docx":
+            commands.append([*_soffice(step), "--convert-to", step.out_ext, "--outdir", str(step.out), str(docx)])
+        return commands
 
 
 _PANDOC_READ = {
@@ -173,6 +208,7 @@ def _dvisvgm(s):
 def document_engines():
     return [
         LibreOffice(),
+        PdfReflow(),
         Pandoc(),
         Simple("Calibre", "ebook-convert", [(_CALIBRE_IN, _CALIBRE_OUT, "lossy", {"priority": 0.3})],
                lambda s: ["ebook-convert", s.src, s.output], env=_calibre_env),
