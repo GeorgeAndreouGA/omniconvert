@@ -77,7 +77,7 @@ RUN apt-get update \
       dcmtk openbabel hdf5-tools netcdf-bin samtools \
       7zip libarchive-tools zstd xz-utils bzip2 qemu-utils genisoimage mame-tools cabextract innoextract lhasa arj cpio squashfs-tools rpm \
       fontforge-nox woff2 libimage-exiftool-perl libemail-outlook-message-perl pst-utils tnef mdbtools sqlite3 graphviz \
-      fonts-liberation fonts-dejavu-core fonts-noto-core fonts-noto-cjk \
+      fonts-liberation fonts-dejavu-core fonts-noto-core fonts-noto-cjk fonts-crosextra-carlito fonts-crosextra-caladea \
  && fc-cache -f \
  && rm -rf /var/lib/apt/lists/* /var/cache/apt/*
 

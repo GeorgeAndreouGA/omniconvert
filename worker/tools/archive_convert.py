@@ -12,11 +12,15 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 MAX_RATIO = 1000
 MAX_FILES = 100000
 CHUNK = 1024 * 1024
+# Given to every extractor. One that isn't told a password asks for it and waits, and bsdtar asks again
+# forever, so an encrypted archive hung until the job's time limit.
+NO_PASSWORD = "no-password"
 
 
 class TooBig(Exception):
@@ -35,8 +39,9 @@ def measure(root):
     return total, count
 
 
-def run_watched(argv, root, limit, cwd=None):
-    proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+def run_watched(argv, root, limit, errors, cwd=None):
+    # What it prints goes to a file: in a pipe nobody reads, a talkative tool would fill it and stall.
+    proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
     try:
         while True:
             try:
@@ -83,8 +88,8 @@ def decompress_single(src, root, kind, limit):
 
 
 def extractors(src, root, kind):
-    bsdtar = ["bsdtar", "-xf", str(src), "-C", str(root), "--no-same-owner", "--no-same-permissions"]
-    seven = ["7z", "x", "-y", "-bd", f"-o{root}", str(src)]
+    bsdtar = ["bsdtar", "-xf", str(src), "-C", str(root), "--no-same-owner", "--no-same-permissions", "--passphrase", NO_PASSWORD]
+    seven = ["7z", "x", "-y", "-bd", f"-p{NO_PASSWORD}", f"-o{root}", str(src)]
     if kind == "arj":
         return [["arj", "x", "-y", str(src), f"{root}/"], seven]
     if kind == "exe":
@@ -127,6 +132,9 @@ def repack(root, output, kind):
     else:
         # -a chooses the format and compression from the output's extension.
         cmd = ["bsdtar", "-a", "-cf", str(output), "-C", str(root), "."]
+        if kind in ("zip", "7z"):
+            # Without this every entry is stored as "./name", and Windows Explorer can show such a ZIP as empty.
+            cmd[-1:-1] = ["-s", r"|^\./||", "-s", r"|^\.$||"]
     subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL)
 
 
@@ -141,15 +149,22 @@ def main():
         if src_fmt in ("gz", "bz2", "xz", "zst"):
             ok = decompress_single(src, root, src_fmt, limit)
         else:
-            ok = False
+            ok = encrypted = False
             for argv in extractors(src, root, src_fmt):
                 if shutil.which(argv[0]) is None:
                     continue
-                if run_watched(argv, root, limit):
-                    ok = True
-                    break
+                with tempfile.TemporaryFile(dir=tmp) as errors:
+                    if run_watched(argv, root, limit, errors):
+                        ok = True
+                        break
+                    errors.seek(max(0, errors.seek(0, os.SEEK_END) - 4000))
+                    said = errors.read().lower()
+                    encrypted = encrypted or any(word in said for word in (b"passphrase", b"password", b"encrypted"))
                 for child in root.iterdir():
                     shutil.rmtree(child, ignore_errors=True) if child.is_dir() else child.unlink(missing_ok=True)
+            if not ok and encrypted:
+                print("this archive needs a password", file=sys.stderr)
+                sys.exit(1)
         if not ok or not any(root.iterdir()):
             print("could not unpack this archive", file=sys.stderr)
             sys.exit(1)

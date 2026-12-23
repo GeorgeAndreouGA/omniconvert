@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from worker.engines.base import PY, TOOLS, Simple
 
-TABLE_IN = ["csv", "tsv", "xlsx", "xls", "xlsb", "ods", "json", "jsonl", "parquet", "feather", "orc", "dta", "sas7bdat", "sav", "sqlite", "mat", "npy", "hdf5"]
+# Workbooks aren't offered as XLSX by the Tables engine, which would keep the values and drop the formulas
+# and formatting. LibreOffice does that.
+WORKBOOK_IN = ["xlsx", "xlsm", "xltx", "xls", "xlsb", "ods"]
+TABLE_IN = ["csv", "tsv", "json", "jsonl", "parquet", "feather", "orc", "dta", "sas7bdat", "sav", "sqlite", "mat", "npy", "hdf5"]
 TABLE_OUT = ["csv", "tsv", "xlsx", "json", "jsonl", "parquet", "feather", "orc", "dta", "sqlite"]
 CONFIG = ["json", "yaml", "toml", "xml", "ini", "plist", "msgpack", "cbor"]
 GRAPHVIZ_OUT = {"svg": "svg", "png": "png", "pdf": "pdf", "ps": "ps", "jpg": "jpg", "gif": "gif", "json": "json", "txt": "plain"}
@@ -27,8 +30,9 @@ def misc_engines():
                lambda s: ["tnef", "--overwrite", "-C", s.out, "-f", s.src]),
         Simple("mdbtools", "mdb-export", [(["mdb"], ["csv"], "lossy", {"terminal": True})],
                lambda s: [PY, "-I", f"{TOOLS}/mdb_export.py", s.src, s.out]),
-        Simple("Tables", None, [(TABLE_IN, TABLE_OUT, "auto", {"priority": 0.1})],
-               lambda s: [PY, "-I", f"{TOOLS}/data_convert.py", s.src, s.output, s.src_fmt, s.dst_fmt, s.out],
+        Simple("Tables", None, [(TABLE_IN, TABLE_OUT, "auto", {"priority": 0.1}),
+                                (WORKBOOK_IN, [f for f in TABLE_OUT if f != "xlsx"], "auto", {"priority": 0.1})],
+               lambda s: [PY, "-I", f"{TOOLS}/data_convert.py", s.src, s.output, s.src_fmt, s.dst_fmt, s.out, s.final_fmt],
                address_space=6 * 1024**3),
         Simple("Settings files", None, [(CONFIG, CONFIG, "lossy")],
                lambda s: [PY, "-I", f"{TOOLS}/config_convert.py", s.src, s.output, s.src_fmt, s.dst_fmt],

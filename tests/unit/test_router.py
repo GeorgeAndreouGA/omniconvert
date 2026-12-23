@@ -198,3 +198,32 @@ def test_the_same_route_wins_in_every_process():
         for seed in (1, 2, 3, 4, 5, 6)
     }
     assert len(outputs) == 1 and json.loads(outputs.pop())
+
+
+def test_a_picture_never_goes_through_a_format_that_loses_colour():
+    # PGM once won the tie against PNG, so converting a colour picture to JPEG XL turned it grey.
+    cat = Catalog({
+        "formats": [{"id": fid, "family": "image"} for fid in ("bmp", "fits", "gif", "jpg", "pbm", "pgm", "png", "jxl")],
+        "groups": [
+            {"engine": "first", "reads": ["bmp"], "writes": ["fits", "gif", "jpg", "pbm", "pgm", "png"], "grade": "exact"},
+            {"engine": "second", "reads": ["fits", "gif", "jpg", "pbm", "pgm", "png"], "writes": ["jxl"], "grade": "exact"},
+        ],
+    })
+    assert [step["to"] for step in cat.route("bmp", "jxl")["steps"]] == ["png", "jxl"]
+    assert [step["to"] for step in cat.route("bmp", "pgm")["steps"]] == ["pgm"]  # still there when asked for
+
+
+def test_a_workbook_keeps_its_sheets_formulas_and_formatting():
+    cat = Catalog({
+        "formats": [{"id": fid, "family": "spreadsheet"} for fid in ("xlsx", "xls", "ods", "csv", "dta", "html", "txt")],
+        "groups": [
+            {"engine": "Tables", "reads": ["xls", "csv", "dta"], "writes": ["csv", "dta", "xlsx"], "grade": "exact"},
+            {"engine": "LibreOffice", "reads": ["xls", "xlsx"], "writes": ["html", "xlsx"], "grade": "lossy"},
+            {"engine": "pandoc", "reads": ["csv", "dta", "html"], "writes": ["txt"], "grade": "lossy"},
+        ],
+    })
+    # Not through DTA, which holds one table. CSV is fine: the Tables engine passes every sheet on in it.
+    assert [step["to"] for step in cat.route("xls", "txt")["steps"]] == ["csv", "txt"]
+    # Not through Tables, which would keep only the values.
+    assert [step["engine"] for step in cat.route("xls", "xlsx")["steps"]] == ["LibreOffice"]
+    assert [step["engine"] for step in cat.route("csv", "xlsx")["steps"]] == ["Tables"]

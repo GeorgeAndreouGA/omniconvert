@@ -7,6 +7,7 @@ import sys
 CHUNK_B64 = 57 * 1024     # a multiple of 3, so chunks join into one valid stream
 CHUNK = 1024 * 1024
 STRING = re.compile(rb"[\x20-\x7e\t]{6,}")
+PRINTABLE = bytes(range(0x20, 0x7F)) + b"\t"
 
 
 def to_base64(src, out):
@@ -25,23 +26,30 @@ def to_hex(src, out):
 
 
 def to_strings(src, out):
+    found = open_run = False  # open_run: a long string is partly written, and may go on
     tail = b""
-    found = False
     while chunk := src.read(CHUNK):
         data = tail + chunk
-        keep = max(0, len(data) - 4096)
-        matches = list(STRING.finditer(data))
-        last_end = 0
-        for match in matches:
-            # A string touching the end may continue in the next chunk.
-            if match.end() == len(data):
-                break
+        # What's printable at the very end may continue in the next chunk.
+        cut = len(data.rstrip(PRINTABLE))
+        head, tail = data[:cut], data[cut:]
+        if open_run and head:
+            lead = len(head) - len(head.lstrip(PRINTABLE))
+            out.write(head[:lead] + b"\n")
+            head = head[lead:]
+            open_run = False
+        for match in STRING.finditer(head):
             out.write(match.group() + b"\n")
             found = True
-            last_end = match.end()
-        tail = data[max(last_end, keep):]
-    for match in STRING.finditer(tail):
-        out.write(match.group() + b"\n")
+        # A very long one is written as it arrives, so it's neither cut short nor held in memory.
+        if open_run or len(tail) >= CHUNK:
+            out.write(tail)
+            found = open_run = True
+            tail = b""
+    if open_run:
+        out.write(tail + b"\n")
+    elif len(tail) >= 6:
+        out.write(tail + b"\n")
         found = True
     if not found:
         sys.exit(79)

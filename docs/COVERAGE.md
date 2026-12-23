@@ -77,7 +77,7 @@ result looks perfect.
 
 ## Blocked: failed even after a retry
 
-These are in `worker/known_bad_pairs.json`, and the catalog never offers them. Most are limits of a tool
+These were added to `worker/known_bad_pairs.json`, and the catalog never offers what is listed there. Some have been fixed and taken off the list since this run. Most are limits of a tool
 with this particular test file, such as an Open Babel crash on one molecule, or a layered picture that
 comes out as several images.
 
