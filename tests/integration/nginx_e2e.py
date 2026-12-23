@@ -36,7 +36,11 @@ def record(name, ok, detail=""):
 
 
 def config() -> str:
-    snippet = (ROOT / "deploy" / "host-nginx-subpath.conf").read_text(encoding="utf-8")
+    shipped = (ROOT / "deploy" / "host-nginx-subpath.conf").read_text(encoding="utf-8")
+    # The snippet refuses everyone until its owner fills in an address. It's filled in with everyone here,
+    # so that what these checks exercise is the gateway's own allow-list.
+    snippet = shipped.replace("# allow YOUR.IP.OR.RANGE;", "allow all;")
+    assert snippet != shipped, "the snippet's allow line has moved"
     return f"""
 events {{}}
 http {{

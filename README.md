@@ -75,7 +75,7 @@ docker compose up -d
 scripts/verify-hardening.sh
 ```
 
-**5. Add the nginx snippet.** Paste `deploy/host-nginx-subpath.conf` into your HTTPS server block and change `/convert/` to the subpath you want, then:
+**5. Add the nginx snippet.** Paste the `location` blocks from `deploy/host-nginx-subpath.conf` into your HTTPS server block, change `/convert/` to the subpath you want, and fill in the `allow` line with who may use it. Until you do, nginx refuses everyone. Then:
 
 ```bash
 sudo nginx -t && sudo systemctl reload nginx
