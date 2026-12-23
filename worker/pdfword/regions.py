@@ -8,6 +8,7 @@ ordinary text.
 from __future__ import annotations
 
 import bisect
+import re
 from dataclasses import dataclass, field
 
 from worker.pdfword.model import Item, Page, Shape
@@ -27,6 +28,8 @@ class Grid:
     cells: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict)
     shades: dict[tuple[int, int], str] = field(default_factory=dict)
     bordered: bool = True
+    # In a table without borders: which of the row edges in ys had a line drawn along them.
+    ruled: set[int] = field(default_factory=set)
 
     @property
     def box(self):
@@ -239,6 +242,274 @@ def _shades(grid: Grid, shapes: list[Shape]) -> None:
                 grid.shades[(r, col)] = shape.fill  # the last one painted is the one seen
 
 
+# ------------------------------------------------------------------------------- unruled tables
+
+_LIST_MARK = re.compile(r"^(?:[•●○◦▪▫■□‣⁃∙·\-–—*➢►▶✓✔→\ue000-\uf8ff]|\(?(?:\d{1,3}|[a-zA-Z]|[ivx]{1,5})[.)])$")
+_EQUATION = re.compile(r"^\(\d+(?:\.\d+)*[a-z]?\)$")
+_MONOSPACE = re.compile(r"mono|courier|consol|typewriter|menlo|source code", re.IGNORECASE)
+
+
+def _text_columns(items: list[Item], width: float) -> float | None:
+    """Where the gutter is, on a page of running text set in two columns."""
+    if not items:
+        return None
+    for x in sorted({round(width * f / 100) for f in range(40, 61)}, key=lambda x: abs(x - width / 2)):
+        left = [i for i in items if i.right <= x]
+        right = [i for i in items if i.x >= x]
+        if len(items) - len(left) - len(right) > 0.06 * len(items):
+            continue
+        # Running text: many lines that fill their side.
+        if all(sum(i.width >= 0.6 * (max(j.right for j in side) - min(j.x for j in side)) and len(i.text) >= 30
+                   for i in side) >= 8 for side in (left, right) if side) and left and right:
+            return x
+    return None
+
+
+@dataclass
+class _Row:
+    items: list
+    top: float
+    bottom: float
+    first: float    # baseline of its first line
+
+
+def _river(size: float) -> float:
+    """The least white space that keeps two columns apart."""
+    return max(4.0, 0.45 * size)
+
+
+def _visual_rows(items: list[Item]) -> list[_Row]:
+    """Items that stand side by side, including a cell centred against two lines of its neighbour."""
+    rows: list[_Row] = []
+    for item in sorted(items, key=lambda i: i.baseline):
+        top, bottom = item.baseline - 0.75 * item.size, item.baseline + 0.2 * item.size
+        row = rows[-1] if rows else None
+        if row and top < row.bottom and item.baseline - row.first <= 3.5 * item.size:
+            row.items.append(item)
+            row.bottom = max(row.bottom, bottom)
+        else:
+            rows.append(_Row([item], top, bottom, item.baseline))
+    return rows
+
+
+def _column_spans(items: list[Item], gap: float) -> list[list[float]]:
+    spans: list[list[float]] = []
+    for item in sorted(items, key=lambda i: i.x):
+        if spans and item.x < spans[-1][1] + gap:
+            spans[-1][1] = max(spans[-1][1], item.right)
+        else:
+            spans.append([item.x, item.right])
+    return spans
+
+
+def _holding(spans, item) -> int | None:
+    return next((k for k, (a, b) in enumerate(spans) if a - 0.5 <= item.x and item.right <= b + 0.5), None)
+
+
+def _joins_cells(rows: list[_Row], spans: list[list[float]], wider: list[list[float]], size: float) -> bool:
+    """Would two columns that some row has both filled have to become one? Words spread apart by
+    justification stand closer together than cells do, and don't count."""
+    for a, b in wider:
+        inside = {k for k, (x0, x1) in enumerate(spans) if a - 0.5 <= x0 and x1 <= b + 0.5}
+        for row in rows:
+            held = sorted((i for i in row.items if _holding(spans, i) in inside), key=lambda i: i.x)
+            for one, two in zip(held, held[1:]):
+                if two.x - one.right >= 0.9 * size and _holding(spans, one) != _holding(spans, two):
+                    return True
+    return False
+
+
+@dataclass
+class _Piece:
+    """What one row puts in one column, on its first line."""
+
+    x: float
+    right: float
+    text: str
+
+
+def _pieces(rows: list[_Row], span) -> list[_Piece]:
+    out = []
+    for row in rows:
+        inside = sorted((i for i in row.items if _holding([span], i) == 0), key=lambda i: i.baseline)
+        if not inside:
+            continue
+        line = sorted((i for i in inside if i.baseline - inside[0].baseline <= 0.3 * i.size), key=lambda i: i.x)
+        out.append(_Piece(line[0].x, max(i.right for i in line), " ".join(i.text.strip() for i in line)))
+    return out
+
+
+def _shared_side(cells: list[_Piece]) -> str | None:
+    """What a column's cells share: a left edge, a right edge or a middle. Its heading may be set
+    differently. None means they share nothing, so this is no column."""
+    body = cells[1:] if len(cells) > 3 else cells
+    shared = []
+    for side, place, slack in (("left", lambda i: i.x, 2.5), ("right", lambda i: i.right, 2.5),
+                               ("middle", lambda i: (i.x + i.right) / 2, 3.0)):
+        values = sorted(place(i) for i in body)
+        middle = values[len(values) // 2]
+        if sum(abs(v - middle) <= slack for v in values) >= 0.7 * len(values):
+            # Figures of one width share every edge: the heading over them settles it.
+            if len(body) < len(cells) and abs(place(cells[0]) - middle) <= slack:
+                return side
+            shared.append(side)
+    if shared:
+        return shared[0]
+    return "left" if len(body) < 3 else None  # too few to tell
+
+
+def _unruled_grid(rows: list[_Row], page: Page) -> Grid | None:
+    """The block of rows as a table, if that is what it is."""
+    items = [i for row in rows for i in row.items]
+    size = sorted(i.size for i in items)[len(items) // 2]
+    spans = _column_spans(items, _river(size))
+    used = [{r for r, row in enumerate(rows) for i in row.items if _holding([span], i) == 0} for span in spans]
+    # A heading that doesn't quite sit over its numbers: neighbours never filled together are one.
+    k = 0
+    while k + 1 < len(spans):
+        if not used[k] & used[k + 1] and spans[k + 1][0] - spans[k][1] < 3 * size:
+            spans[k] = [spans[k][0], spans.pop(k + 1)[1]]
+            used[k] |= used.pop(k + 1)
+        else:
+            k += 1
+    # Cells stand further apart than words. Where the usual gap is a word's, it is one column.
+    k = 0
+    while k + 1 < len(spans):
+        gaps = []
+        for row in rows:
+            before = [i.right for i in row.items if _holding([spans[k]], i) == 0]
+            after = [i.x for i in row.items if _holding([spans[k + 1]], i) == 0]
+            if before and after:
+                gaps.append(min(after) - max(before))
+        if gaps and sorted(gaps)[len(gaps) // 2] <= 1.02 * size:
+            spans[k] = [spans[k][0], spans.pop(k + 1)[1]]
+        else:
+            k += 1
+    if not 2 <= len(spans) <= 16 or len(rows) * len(spans) > MAX_TABLE_CELLS:
+        return None
+    filled = [len({_holding(spans, i) for i in row.items}) for row in rows]
+    if sum(n > 1 for n in filled) < 3:
+        return None
+    columns = [_pieces(rows, span) for span in spans]
+    sides = [_shared_side(cells) for cells in columns]
+    if None in sides:
+        return None
+    if all(_LIST_MARK.match(c.text) for c in columns[0]) or any("...." in i.text or ". . ." in i.text for i in items):
+        return None  # a list, or a table of contents
+    if all(_EQUATION.match(c.text) for c in columns[-1]):
+        return None  # numbered equations
+    if sum(bool(_MONOSPACE.search(i.font.family or "")) for i in items) >= 0.8 * len(items):
+        return None  # code or a terminal listing, where the spacing is the layout
+    lengths = [sorted(len(i.text) for i in cells)[len(cells) // 2] for cells in columns]
+    full = [sum(c.right - c.x >= 0.8 * (b - a) for c in cells) >= 0.6 * len(cells)
+            for cells, (a, b) in zip(columns, spans)]
+    if min(lengths) > (25 if len(spans) == 2 else 30) or (min(lengths) >= 18 and all(full)):
+        return None  # text set in columns, not a table
+
+    pad = min(5.0, min(b[0] - a[1] for a, b in zip(spans, spans[1:])) / 2)
+    # A border stands close to the edge that the text beside it is aligned to, so it stays put.
+    xs = [spans[0][0] - pad]
+    for (a, b), before, after in zip(zip(spans, spans[1:]), sides, sides[1:]):
+        if after == "left" and before != "right":
+            xs.append(b[0] - pad)
+        elif before == "right" and after != "left":
+            xs.append(a[1] + pad)
+        else:
+            xs.append((a[1] + b[0]) / 2)
+    xs.append(spans[-1][1] + pad)
+    ys = [rows[0].top - 0.25 * size]
+    ys += [(above.bottom + below.top) / 2 for above, below in zip(rows, rows[1:])]
+    ys.append(rows[-1].bottom + 0.3 * size)
+
+    # Where the cells are painted, the paint says where their edges are.
+    fills = [s for s in _cell_fills(page) if any(_inside(i, (s.x0, s.y0, s.x1, s.y1)) for i in items)]
+    if fills:
+        for k in range(1, len(spans)):
+            xs[k] = next((s.x0 for s in fills if spans[k - 1][1] - 1 <= s.x0 <= spans[k][0] + 1), xs[k])
+        for k in range(1, len(rows)):
+            ys[k] = next((s.y0 for s in fills if rows[k - 1].bottom - 2 <= s.y0 <= rows[k].top + 2), ys[k])
+        xs[0], xs[-1] = min(xs[0], *(s.x0 for s in fills)), max(xs[-1], *(s.x1 for s in fills))
+        ys[0], ys[-1] = min(ys[0], *(s.y0 for s in fills)), max(ys[-1], *(s.y1 for s in fills))
+
+    # Rules drawn across the table are kept, and say where its outer edges really are.
+    ruled = set()
+    level = [((y0 + y1) / 2, x0, x1) for shape in page.shapes for x0, y0, x1, y1 in shape.rules if y1 - y0 <= 2]
+    # Some writers draw one line across the table, others a piece under each cell.
+    for y, x0, x1 in _merge(level) if len(level) <= MAX_RULES else []:
+        if min(x1, xs[-1]) - max(x0, xs[0]) < 0.6 * (xs[-1] - xs[0]):
+            continue
+        k = min(range(len(ys)), key=lambda k: abs(ys[k] - y))
+        if abs(ys[k] - y) <= 1.2 * size:
+            ruled.add(k)
+            if k in (0, len(ys) - 1):
+                ys[k] = y
+    grid = Grid(xs, ys, bordered=False, ruled=ruled)
+    grid.cells = {(r, c): (1, 1) for r in range(len(rows)) for c in range(len(spans))}
+    _shades(grid, page.shapes)
+    return grid
+
+
+def aligned_tables(page: Page, ruled: list[Grid], skip: set[int]) -> list[Grid]:
+    """Tables drawn without borders, found by their words standing in columns. `skip` holds the
+    ids of items that are running headers or footers."""
+    items = [i for i in page.items if i.text.strip() and id(i) not in skip
+             and not any(_inside(i, g.box) for g in ruled)]
+    gutter = _text_columns(items, page.width)
+    if gutter is None:
+        return _tables_among(page, items)
+    # A table in one column of a two column page stands beside the other column's text.
+    return (_tables_among(page, [i for i in items if i.right <= gutter])
+            + _tables_among(page, [i for i in items if i.x >= gutter]))
+
+
+def _tables_among(page: Page, items: list[Item]) -> list[Grid]:
+    rows = _visual_rows(items)
+    tables, start = [], 0
+    while start < len(rows):
+        size = max(i.size for i in rows[start].items)
+        spans = _column_spans(rows[start].items, _river(size))
+        if len(spans) < 2:
+            start += 1
+            continue
+        block = [rows[start]]
+        end = start + 1
+        while end < len(rows):
+            row = rows[end]
+            gap = row.top - block[-1].bottom
+            if gap > 2.2 * size:
+                break
+            everything = [i for r in block for i in r.items] + row.items
+            wider = _column_spans(everything, _river(size))
+            if len(wider) < 2 or _joins_cells(block, spans, wider, size):
+                break
+            if len(_column_spans(row.items, _river(size))) == 1:
+                # One piece on its own: either the next line of a wrapped cell, or the text after.
+                column = next((k for k, (a, b) in enumerate(spans)
+                               if all(a - 2 <= i.x < b for i in row.items)), None)
+                above = [i for i in block[-1].items if column is not None and _holding(spans, i) == column]
+                width = spans[column][1] - spans[column][0] if column is not None else 0
+                if (gap <= 0.6 * size and above and max(i.right for i in above) >= spans[column][1] - 0.3 * width):
+                    last = block[-1]
+                    block[-1] = _Row(last.items + row.items, last.top, row.bottom, last.first)
+                    end += 1
+                    continue
+                if gap > 0.9 * size or column is None:
+                    break
+            block.append(row)
+            spans = wider
+            end += 1
+        while block and len(_column_spans(block[-1].items, _river(size))) == 1 and len(block) > 3:
+            block.pop()
+            end -= 1
+        grid = _unruled_grid(block, page)
+        if grid:
+            tables.append(grid)
+            start = end
+        else:
+            start += 1
+    return tables
+
+
 # ------------------------------------------------------------------------------------- decorations
 
 def sheet_grid(page: Page) -> Grid | None:
@@ -269,6 +540,12 @@ def sheet_grid(page: Page) -> Grid | None:
             used[k] |= used.pop(k + 1)
         else:
             k += 1
+    # Justified text set in columns also comes as short pieces, one per word: what counts is how
+    # much each cell would hold.
+    cells = sorted(len(" ".join(i.text for i in row if a - 0.5 <= i.x <= b)) for row in rows for a, b in columns
+                   if any(a - 0.5 <= i.x <= b for i in row))
+    if cells[len(cells) // 2] > 14:
+        return None
     shared = sum(len(row) for row in rows if len(row) >= 3)
     if len(rows) < 3 or not 3 <= len(columns) <= 40 or shared < 0.6 * len(items):
         return None
@@ -329,6 +606,10 @@ def mark_underlines(page: Page) -> None:
     free = [(y0, x0, x1) for x0, y0, x1, _y1 in level
             if not any(x0 - _SNAP <= x <= x1 + _SNAP and top - _SNAP <= y0 <= bottom + _SNAP
                        for x, top, _x, bottom in upright)]
+    # A line much longer than the words over it is a separator or the rule of a table.
+    free = [(y, x0, x1) for y, x0, x1 in free
+            if sum(max(0.0, min(x1, i.right) - max(x0, i.x)) for i in page.items
+                   if 0.3 <= y - i.baseline <= 0.22 * i.size + 1) >= 0.7 * (x1 - x0)]
     free.sort()
     heights = [f[0] for f in free]
     items: list[Item] = []

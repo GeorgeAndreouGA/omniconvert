@@ -33,6 +33,10 @@ def line(x0, y0, x1, y1):
     return f"0.8 w {x0} {HEIGHT - y0} m {x1} {HEIGHT - y1} l S\n"
 
 
+def fill(x, top, width, height):
+    return f"q 0.3 0.5 0.75 rg {x} {HEIGHT - top - height} {width} {height} re f Q\n"
+
+
 def picture(x, top, width, height):
     return f"q {width} 0 0 {height} {x} {HEIGHT - top - height} cm /Im Do Q\n"
 
@@ -157,7 +161,111 @@ def test_values_lined_up_without_ruling_become_a_borderless_table(tmp_path):
     page = "".join(text(x, 80 + 15 * r, value) for r, row in enumerate(rows) for x, value in zip((72, 220, 340), row))
     body = converted(tmp_path, page)["word/document.xml"]
     assert body.count("<w:tr>") == 4 and body.count("<w:tc>") == 12
-    assert "FFFFFF" in body
+    assert 'w:val="nil"' in body
+
+
+def cells_of(body):
+    return [" ".join(t for t, _ in paragraphs(c) if t) for c in re.findall(r"<w:tc>(.*?)</w:tc>", body, re.S)]
+
+
+def row_of(baseline, values, at=(72, 160, 390)):
+    return "".join(text(x, baseline, value) for x, value in zip(at, values))
+
+
+STOCK = [("Item", "Description", "Price"),
+         ("Rope", "Braided polyester mooring line", "12.50"),
+         ("Fender", "Inflatable side fender in white", "34.00"),
+         ("Anchor", "Galvanised plough anchor", "189.00")]
+
+
+def test_a_table_without_borders_among_text_becomes_a_table_without_borders(tmp_path):
+    page = prose(80) + "".join(row_of(150 + 18 * r, row) for r, row in enumerate(STOCK)) + prose(260) + prose(330)
+    body = converted(tmp_path, page)["word/document.xml"]
+    assert body.count("<w:tbl>") == 1
+    assert cells_of(body) == [value for row in STOCK for value in row]
+    assert 'w:val="nil"' in body and "<w:tcBorders>" not in body
+    outside = re.sub(r"<w:tbl>.*?</w:tbl>", "", body, flags=re.S)
+    assert [t for t, _ in paragraphs(outside) if t] == [" ".join(PROSE)] * 3
+
+
+def test_figures_set_flush_right_stay_flush_right(tmp_path):
+    rows = [("Branch", 374.9, "Units"), ("Athens", 381.6, "120"), ("Piraeus", 387.8, "95"), ("Patras", 381.6, "143")]
+    page = "".join(text(72, 150 + 18 * r, name) + text(x, 150 + 18 * r, figure) for r, (name, x, figure) in enumerate(rows))
+    body = converted(tmp_path, prose(80) + page + prose(260) + prose(330))["word/document.xml"]
+    cells = re.findall(r"<w:tc>(.*?)</w:tc>", body, re.S)
+    assert ['<w:jc w:val="right"/>' in cell for cell in cells] == [False, True] * 4
+
+
+def test_lines_drawn_across_a_table_are_kept_and_no_others(tmp_path):
+    page = prose(80) + "".join(row_of(160 + 18 * r, row) for r, row in enumerate(STOCK))
+    page += line(70, 146, 430, 146) + line(70, 222, 430, 222)
+    # The line under the heading is drawn a cell at a time, as browsers do it.
+    page += "".join(line(a, 166, b, 166) for a, b in ((70, 155), (155, 385), (385, 430))) + prose(260)
+    body = converted(tmp_path, page)["word/document.xml"]
+    drawn = [re.findall(r"<w:(top|bottom) w:val=\"single\"", c) for c in re.findall(r"<w:tc>(.*?)</w:tc>", body, re.S)]
+    assert drawn[0] == ["top", "bottom"] and drawn[-1] == ["bottom"]
+    assert drawn[6] == []
+    assert "<w:u " not in body  # the lines are not underlining
+
+
+def test_painted_cells_set_the_edges_of_a_table(tmp_path):
+    rows = [("Goods", "Amphorae", "Price"), ("Olive oil", "40", "12"), ("Wine", "25", "18")]
+    page = "".join(fill(x, 140 + 30 * r, 139, 29) for r in range(3) for x in (70, 210, 350))
+    page += "".join(row_of(158 + 30 * r, row, (76, 216, 356)) for r, row in enumerate(rows))
+    body = converted(tmp_path, prose(80) + page + prose(300))["word/document.xml"]
+    assert cells_of(body) == [value for row in rows for value in row]
+    assert body.count('w:fill="4D80BF"') == 9
+    assert len(set(re.findall(r"<w:gridCol w:w=\"(\d+)\"", body))) <= 2  # equal columns, give or take rounding
+
+
+def test_text_set_in_columns_is_not_taken_for_a_table(tmp_path):
+    page = "".join(text(x, 80 + 14 * k, "the tide gauge was read every morning")
+                   for k in range(12) for x in (60, 320))
+    assert "<w:tbl>" not in converted(tmp_path, page)["word/document.xml"]
+
+
+def justified(x, baseline, sentence, width):
+    """A line as a justifying writer sets it: every word placed so that the line fills its column."""
+    helvetica = {"a": 556, "f": 278, "i": 222, "l": 222, "m": 833, "r": 333, "s": 500, "t": 278, "v": 500, "w": 722, "y": 500}
+    words = sentence.split()
+    sizes = [sum(helvetica.get(letter, 556) for letter in word) * 11 / 1000 for word in words]
+    gap, out = (width - sum(sizes)) / (len(words) - 1), ""
+    for word, size in zip(words, sizes):
+        out, x = out + text(round(x, 1), baseline, word), x + size + gap
+    return out
+
+
+def test_justified_words_in_narrow_columns_are_not_taken_for_a_table(tmp_path):
+    lines = ["the tide was read at noon", "a buoy had been moved out", "no rope on the quay is new"]
+    page = "".join(justified(column, 80 + 14 * k, lines[(c + k) % 3], 150)
+                   for k in range(10) for c, column in enumerate((50, 230, 410)))
+    assert "<w:tbl>" not in converted(tmp_path, page)["word/document.xml"]
+
+
+def test_a_list_with_its_numbers_set_apart_stays_a_list(tmp_path):
+    steps = ["Check the moorings", "Read the gauge", "Log the depth", "Sign the sheet"]
+    page = prose(80) + "".join(text(90, 150 + 16 * k, f"{k + 1}.") + text(120, 150 + 16 * k, step)
+                               for k, step in enumerate(steps))
+    assert "<w:tbl>" not in converted(tmp_path, page)["word/document.xml"]
+
+
+FULL = "The inspectors walked the whole of the outer mole and then the fuel quay"
+
+
+@pytest.mark.parametrize("wrapped", ["12. None of the ladders there had moved at all since the spring of the year",
+                                     "1. None of the ladders there had moved at all since the spring of the year",
+                                     "- and none of the ladders there had moved since the spring of that year"])
+def test_a_wrapped_line_that_looks_like_a_list_item_stays_in_its_paragraph(tmp_path, wrapped):
+    lines = [FULL, FULL, FULL, wrapped, FULL, "the spring survey."]
+    body = converted(tmp_path, "".join(text(72, 80 + 14 * k, words) for k, words in enumerate(lines)))["word/document.xml"]
+    assert "w:numPr" not in body
+    assert [t for t, _ in paragraphs(body) if t] == [" ".join(lines)]
+
+
+def test_a_list_straight_after_a_full_line_is_still_a_list(tmp_path):
+    lines = [FULL, FULL, FULL, "1. Replace the two fenders.", "2. Paint the bollards."]
+    body = converted(tmp_path, "".join(text(72, 80 + 14 * k, words) for k, words in enumerate(lines)))["word/document.xml"]
+    assert [t for t, p in paragraphs(body) if "w:numPr" in p] == ["Replace the two fenders.", "Paint the bollards."]
 
 
 def test_repeated_lines_become_header_and_footer_with_page_numbers(tmp_path):

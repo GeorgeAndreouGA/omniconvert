@@ -10,6 +10,7 @@ Runs inside the sandbox, started by worker/tools/pdf_to_word.py.
 from __future__ import annotations
 
 import hashlib
+import re
 
 from worker.pdfword import extract, regions
 from worker.pdfword.docx import write_docx
@@ -27,10 +28,27 @@ def _within(x, y, box) -> bool:
     return box[0] <= x <= box[2] and box[1] <= y <= box[3]
 
 
+def _running_items(pages) -> list[set[int]]:
+    """Per page, the text that repeats on other pages in the top or bottom margin."""
+    seen: dict[tuple, set] = {}
+    places = []
+    for number, page in enumerate(pages):
+        found = []
+        for item in page.items:
+            band = item.baseline < 0.09 * page.height or item.baseline > 0.91 * page.height
+            if band:
+                key = (item.baseline < page.height / 2, re.sub(r"\d+", "#", item.text.strip().lower()))
+                seen.setdefault(key, set()).add(number)
+                found.append((id(item), key))
+        places.append(found)
+    return [{ident for ident, key in found if len(seen[key]) > 1} for found in places]
+
+
 def convert(source, target) -> None:
     pdf = extract.open_pdf(source)
     pages, title = extract.extract(pdf)
     tables, drawings = [], 0
+    running = _running_items(pages)
     for number, page in enumerate(pages):
         page_tables = regions.find_tables(page)
         boxes = regions.find_drawings(page, page_tables)
@@ -53,10 +71,9 @@ def convert(source, target) -> None:
                                        hashlib.sha1(data).hexdigest()[:16]))
         regions.take_bullets(page)
         regions.mark_underlines(page)
-        if not page_tables:
-            sheet = regions.sheet_grid(page)
-            page_tables = [sheet] if sheet else []
-        tables.append(page_tables)
+        # A page that is one big sheet of values, or else whatever tables stand among its text.
+        sheet = None if page_tables else regions.sheet_grid(page)
+        tables.append([sheet] if sheet else page_tables + regions.aligned_tables(page, page_tables, running[number]))
     if not any(page.items or page.images for page in pages):
         raise NothingToConvert
     document = layout(pages, tables, title)

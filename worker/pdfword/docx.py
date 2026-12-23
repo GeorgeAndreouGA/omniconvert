@@ -176,8 +176,12 @@ class _Writer:
         return f"<w:p><w:pPr>{pPr}{section}</w:pPr>{part.picture(image)}</w:p>"
 
     def table(self, t: Table) -> str:
-        colour = "auto" if t.bordered else "FFFFFF"
-        border = f'<w:{{0}} w:val="single" w:sz="4" w:space="0" w:color="{colour}"/>'
+        if t.bordered:
+            border = '<w:{0} w:val="single" w:sz="4" w:space="0" w:color="auto"/>'
+        elif any(cell.shade for row in t.rows for cell in row):  # shaded cells are told apart by white lines
+            border = '<w:{0} w:val="single" w:sz="4" w:space="0" w:color="FFFFFF"/>'
+        else:
+            border = '<w:{0} w:val="nil"/>'
         props = f'<w:tblW w:w="{_twips(sum(t.columns))}" w:type="dxa"/>'
         if t.indent > 1:
             props += f'<w:tblInd w:w="{_twips(t.indent)}" w:type="dxa"/>'
@@ -195,6 +199,10 @@ class _Writer:
                     tcPr += f'<w:gridSpan w:val="{cell.span}"/>'
                 if cell.merge:
                     tcPr += f'<w:vMerge w:val="{cell.merge}"/>'
+                rules = "".join(f'<w:{side} w:val="single" w:sz="6" w:space="0" w:color="auto"/>'
+                                for side, drawn in (("top", cell.top_line), ("bottom", cell.bottom_line)) if drawn)
+                if rules:
+                    tcPr += f"<w:tcBorders>{rules}</w:tcBorders>"
                 if cell.shade:
                     tcPr += f'<w:shd w:val="clear" w:color="auto" w:fill="{cell.shade}"/>'
                 body = "".join(self.paragraph(p, in_cell=True, background=cell.shade) for p in cell.paragraphs) or (
