@@ -177,6 +177,12 @@ def test_picture_is_kept_in_line_with_the_text(tmp_path):
     assert any(name.startswith("word/media/") for name in parts)
 
 
+def test_line_art_alone_is_kept_as_a_picture(tmp_path):
+    parts = converted(tmp_path, line(100, 100, 300, 220) + line(100, 220, 300, 100))
+    assert "<wp:inline" in parts["word/document.xml"]
+    assert any(name.startswith("word/media/") for name in parts)
+
+
 def test_empty_and_locked_files_are_reported(tmp_path):
     with pytest.raises(NothingToConvert):
         convert(make_pdf(tmp_path / "blank.pdf", [""]), tmp_path / "a.docx")

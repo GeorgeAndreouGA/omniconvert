@@ -33,7 +33,12 @@ def convert(source, target) -> None:
     tables, drawings = [], 0
     for number, page in enumerate(pages):
         page_tables = regions.find_tables(page)
-        for box in regions.find_drawings(page, page_tables):
+        boxes = regions.find_drawings(page, page_tables)
+        if page.shapes and not page.images and not any(i.text.strip() for i in page.items):
+            # Nothing but line art, however little: keep it all as one picture.
+            boxes, page_tables = [(min(s.x0 for s in page.shapes) - 1, min(s.y0 for s in page.shapes) - 1,
+                                   max(s.x1 for s in page.shapes) + 1, max(s.y1 for s in page.shapes) + 1)], []
+        for box in boxes:
             if drawings >= MAX_DRAWINGS:
                 break
             box = (max(0, box[0]), max(0, box[1]), min(page.width, box[2]), min(page.height, box[3]))
