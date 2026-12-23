@@ -78,6 +78,7 @@ class Page:
             f"script-src {script_src}; "
             f"style-src {style_src}; "
             "font-src data:; "
+            "img-src data:; "
             "connect-src 'self'; "
             "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; "
             "require-trusted-types-for 'script'"

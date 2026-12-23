@@ -2,7 +2,7 @@
 
 A self-hosted file converter for a Raspberry Pi 4 (8 GB) behind your own nginx. Drop in a file, choose a format, and download the result. Nothing is kept: files are held in memory only, never written to disk, and deleted the moment you download them.
 
-Each conversion is shown as a route. When no single tool can do the job, it chains several: `.md` to `.pdf` runs pandoc and then WeasyPrint.
+The page shows what each conversion keeps. When no single tool can do the job, it chains several and shows the steps: `.md` to `.pdf` runs pandoc and then WeasyPrint.
 
 ## What it can and can't convert
 
@@ -337,4 +337,4 @@ scripts/                          permissions, preflight, hardening check, scan,
 
 ## Credits
 
-Built on FFmpeg, ImageMagick, libvips, LibreOffice, pandoc, Calibre, Ghostscript, Poppler, Inkscape, GDAL, Assimp, Open Babel, LibreDWG, Apache Tika, ExifTool, Tesseract and many others, under their own licenses. Several are GPL, so the worker image as a whole is subject to their terms when you distribute it. Overpass and Overpass Mono fonts are under the SIL Open Font License.
+Built on FFmpeg, ImageMagick, libvips, LibreOffice, pandoc, Calibre, Ghostscript, Poppler, Inkscape, GDAL, Assimp, Open Babel, LibreDWG, Apache Tika, ExifTool, Tesseract and many others, under their own licenses. Several are GPL, so the worker image as a whole is subject to their terms when you distribute it. The IBM Plex Sans font is under the SIL Open Font License.
