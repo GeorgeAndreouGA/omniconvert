@@ -46,7 +46,7 @@ Video encoding is software-only, because hardware encoding would need device acc
 
 ### PDF to Word
 
-A PDF holds letters at positions, not paragraphs. `worker/pdfword` works the structure back out and writes ordinary Word text: paragraphs, headings, numbered and bulleted lists, tables, headers and footers with page numbers, and pictures in line. Nothing is placed in floating text boxes, so it edits like any other document. ODT and RTF are made from that Word file.
+A PDF holds letters at positions, not paragraphs. `worker/pdfword` works the structure back out and writes ordinary Word text: paragraphs, headings, numbered and bulleted lists, tables with or without borders, headers and footers with page numbers, and pictures in line. Nothing is placed in floating text boxes, so it edits like any other document. ODT and RTF are made from that Word file.
 
 It favours editing over an exact copy of the page. Columns are read one after another, tables that stood side by side are stacked, charts and drawings become pictures, and a scanned page stays a picture because no text is read out of it.
 

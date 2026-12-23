@@ -128,6 +128,8 @@ class Cell:
     merge: str | None = None       # "restart" or "continue", for cells spanning rows
     shade: str | None = None
     valign: str = "top"
+    top_line: bool = False         # a rule drawn along this edge of an otherwise borderless table
+    bottom_line: bool = False
 
 
 @dataclass

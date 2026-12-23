@@ -376,6 +376,36 @@ def _marker(line: Line) -> Marker | None:
     return Marker(format_, value, suffix, length, line.left, max(text_x, line.left + 0.5 * line.size))
 
 
+def _fits(previous: Line, line: Line) -> bool:
+    """Would the first word of this line have fitted on the one before? If so, it was not wrapped."""
+    first = line.items[0]
+    length = len(line.text.split()[0])
+    if length < len(first.offsets):
+        width = first.offsets[length] - first.x
+    else:
+        width = first.width
+    return previous.right + 0.25 * line.size + width <= previous.col_right - 1
+
+
+def _wrapped_sentence(previous: Line, line: Line, following: Line | None, marker: Marker,
+                      earlier: list[Marker]) -> bool:
+    """Is what looks like a list marker only a sentence that wrapped, as in "came to / 12. Then"?"""
+    dash = marker.format == "bullet" and marker.suffix in ("-", "–", "—")
+    if (marker.format == "bullet" and not dash) or previous.text.rstrip().endswith(":"):
+        return False
+    # Text wraps only when the next word didn't fit. A number past the first, with no list before it,
+    # is a sentence's number even where the column's edge is only roughly known.
+    if _fits(previous, line) and (dash or marker.value <= 1 or not _is_full(previous, line)):
+        return False
+    # A real list goes on.
+    if any(m.format == marker.format and (dash and abs(m.x - marker.x) < 3 or not dash and m.value == marker.value - 1)
+           for m in earlier):
+        return False
+    after = _marker(following) if following else None
+    return not (after and after.format == marker.format and abs(after.x - marker.x) < 3
+                and (dash or after.value == marker.value + 1))
+
+
 # ------------------------------------------------------------------------------------ blocks
 
 def _same_level(a: Marker, b: Marker, size: float) -> bool:
@@ -589,9 +619,13 @@ def _cell_paragraphs(items, box, words, body_size, family) -> list[Paragraph]:
     groups: list[list[Line]] = []
     for line in lines:
         line.col_left, line.col_right = x0 + 4, x1 - 4
+    for n, line in enumerate(lines):
         previous = groups[-1][-1] if groups else None
+        marker = _marker(line)
         if (previous and abs(line.size - previous.size) <= 0.6 and 0 < line.baseline - previous.baseline < 2 * line.size
-                and _is_full(previous, line) and not _marker(line)):
+                and _is_full(previous, line)
+                and (not marker or _wrapped_sentence(previous, line, lines[n + 1] if n + 1 < len(lines) else None,
+                                                     marker, [m for g in groups if (m := _marker(g[0]))]))):
             groups[-1].append(line)
         else:
             groups.append([line])
@@ -642,7 +676,8 @@ def _table(placed: Placed, words, body_size, family, margin_left, text_width) ->
                 elif above > 3 and paragraphs:
                     paragraphs[0].space_before = min(above - 2, 12)
             merge = None if height == 1 else "restart" if anchor_row == r else "continue"
-            row.append(Cell(paragraphs, sum(columns[col:col + width]), width, merge, grid.shades.get(anchor), valign))
+            row.append(Cell(paragraphs, sum(columns[col:col + width]), width, merge, grid.shades.get(anchor), valign,
+                            r in grid.ruled, r + 1 in grid.ruled))
             col += width
         rows.append(row)
     indent = _clamp(grid.xs[0] - margin_left, 0, max(0, text_width - sum(columns)))
@@ -808,6 +843,8 @@ def layout(pages: list[Page], grids: list[list[Grid]], title: str | None = None)
             return False
         if cur.kind == "listItem":
             m = cur.marker
+            if abs(line.left - m.x) <= 3:  # a list typed without a hanging indent
+                return not _fits(prev, line)
             return line.left > m.x + 0.4 * s and abs(line.left - (cur.cont_left if len(cur.lines) > 1 else m.text_x)) <= max(4, 0.8 * s)
         if len(cur.lines) == 1:
             indent = prev.left - line.left
@@ -818,10 +855,21 @@ def layout(pages: list[Page], grids: list[list[Grid]], title: str | None = None)
     flow: list = []
     for index, (page, lines) in enumerate(zip(pages, lines_by_page)):
         blocks: list = []
-        for line in lines:
+        for n, line in enumerate(lines):
             heading = is_heading_size(line.size)
             marker = None if heading else _marker(line)
             cur = blocks[-1] if blocks else None
+            if marker and cur and cur.kind != "heading":
+                prev = cur.lines[-1]
+                # Where the block's running text starts.
+                start = cur.cont_left if len(cur.lines) > 1 else cur.marker.text_x if cur.marker else prev.left
+                in_place = (abs(line.left - start) <= max(4, 0.8 * line.size)
+                            or (cur.marker is not None and abs(line.left - cur.marker.x) <= 3)
+                            or (cur.marker is None and len(cur.lines) == 1 and 0 <= prev.left - line.left <= 6 * line.size))
+                if (in_place and 0.3 * line.size < line.baseline - prev.baseline <= lead * line.size * 1.25 + 1
+                        and _wrapped_sentence(prev, line, lines[n + 1] if n + 1 < len(lines) else None, marker,
+                                              [b.marker for b in blocks if b.marker])):
+                    marker = None
             if cur and not marker and continues(cur, line, heading):
                 if len(cur.lines) == 1:
                     cur.cont_left = line.left
