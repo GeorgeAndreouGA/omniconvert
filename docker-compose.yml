@@ -21,7 +21,7 @@ services:
     build:
       context: .
       dockerfile: docker/gateway.Dockerfile
-    image: omniconvert-gateway:1.2.0
+    image: omniconvert-gateway:1.3.0
     container_name: omniconvert-gateway
     user: "10001:10001"
     stop_grace_period: 10s
@@ -93,7 +93,7 @@ services:
     build:
       context: .
       dockerfile: docker/worker.Dockerfile
-    image: omniconvert-worker:1.2.0
+    image: omniconvert-worker:1.3.0
     container_name: omniconvert-worker
     user: "10002:10002"
     stop_grace_period: 30s

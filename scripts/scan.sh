@@ -11,7 +11,7 @@ set -euo pipefail
 
 TRIVY_IMAGE=${TRIVY_IMAGE:-aquasec/trivy:0.68.1}
 status=0
-for image in omniconvert-gateway:1.2.0 omniconvert-worker:1.2.0; do
+for image in omniconvert-gateway:1.3.0 omniconvert-worker:1.3.0; do
     echo "== $image"
     docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro -v omniconvert-trivy-cache:/root/.cache \
         "$TRIVY_IMAGE" image --quiet --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "$image" || status=1
