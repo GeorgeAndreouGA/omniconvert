@@ -20,3 +20,6 @@ brotli
 # Images and detection
 vtracer
 magika
+# PDF to Word
+pypdfium2
+pillow
