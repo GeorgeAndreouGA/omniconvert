@@ -31,6 +31,18 @@ GRADE_RANK = {grade: rank for rank, grade in enumerate(GRADES)}
 STEP_COST = {"exact": 1.0, "lossy": 3.0, "extract": 8.0, "package": 12.0}
 MAX_HOPS = 3
 UNKNOWN = "unknown"
+# Formats that can't hold a whole picture. They are fine as what was asked for, never as a step on the
+# way: PGM and PBM drop colour, GIF keeps 256 colours, and ImageMagick reads one colour of a FITS.
+NEVER_BETWEEN = {"pgm", "pbm", "gif", "fits"}
+# Formats that can hold several sheets. They never go through a format that holds one table on the way
+# somewhere else, since the route would stop at the second sheet. CSV is the exception: the Tables engine
+# writes every sheet into the one file it passes on. And the Tables engine never makes their XLSX: it
+# keeps the values and drops the formulas and formatting.
+WORKBOOKS = {"xls", "xlsx", "xlsm", "xlsb", "xltx", "ods", "fods", "numbers", "sxc", "qpw"}
+ONE_TABLE = {"tsv", "dta", "jsonl", "parquet", "feather", "orc"}
+# Of routes that cost the same, the one through PNG wins, since it keeps colour, transparency and every
+# pixel. Small enough never to outweigh an engine's priority.
+NOT_PNG_BETWEEN = 0.001
 
 _ID = re.compile(r"^[a-z0-9][a-z0-9._+-]{0,31}$")
 MAX_FORMATS = 20000
@@ -176,7 +188,7 @@ class Catalog:
     def step_grade(self, group: dict, dst: str) -> str:
         if group["grade"] != "auto":
             return group["grade"]
-        return "lossy" if self.formats[dst]["lossy"] else "exact"
+        return "lossy" if self.formats[dst]["lossy"] or dst in ("pgm", "pbm") else "exact"
 
     def _search(self, source: str) -> dict[str, tuple[float, list[tuple[int, str, str, str]]]]:
         """Cheapest path to every reachable format within MAX_HOPS."""
@@ -184,6 +196,8 @@ class Catalog:
         reach = self.reach(source)
         universal = set(self.universal)
         frontier = {source}
+        workbook = source in WORKBOOKS
+        never_between = NEVER_BETWEEN | ONE_TABLE if workbook else NEVER_BETWEEN
         for _hop in range(MAX_HOPS):
             changed: set[str] = set()
             # Sorted, so routes that cost the same are settled the same way in every process. A set's
@@ -206,12 +220,16 @@ class Catalog:
                             continue
                         if not self._allowed(group, dst, reach, index in universal):
                             continue
+                        if workbook and dst == "xlsx" and group["engine"] == "Tables":
+                            continue
                         grade = self.step_grade(group, dst)
                         new_cost = cost + STEP_COST[grade] + group["priority"]
+                        if path and node != "png":
+                            new_cost += NOT_PNG_BETWEEN
                         if new_cost < best.get(dst, (float("inf"), None))[0]:
                             step = (index, node, dst, grade)
                             best[dst] = (new_cost, [*path, step])
-                            if not group["terminal"]:
+                            if not group["terminal"] and dst not in never_between:
                                 changed.add(dst)
                             else:
                                 changed.discard(dst)

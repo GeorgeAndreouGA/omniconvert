@@ -9,7 +9,12 @@ import subprocess
 from worker.engines.base import PY, SYS_PY, TOOLS, Engine, Simple, group
 
 WRITER_IN = ["doc", "dot", "docx", "docm", "dotx", "odt", "ott", "fodt", "rtf", "wpd", "wps", "lwp", "abw", "hwp", "pages", "sxw", "txt", "html", "mw", "cwk", "wri"]
-CALC_IN = ["xls", "xlsx", "xlsm", "xlsb", "xltx", "ods", "fods", "csv", "tsv", "dif", "slk", "dbf", "wk1", "numbers", "sxc", "qpw"]
+# No CSV or TSV: LibreOffice's import evaluates "=" cells, drops leading zeros and prints the file name as a
+# page header. They become a workbook first (the Tables engine), which it then reads.
+CALC_IN = ["xls", "xlsx", "xlsm", "xlsb", "xltx", "ods", "fods", "numbers", "sxc", "qpw"]
+# Only these have a single sheet for certain. LibreOffice writes just the first sheet to CSV, so the others
+# become an XLSX first and the Tables engine writes every sheet from that.
+ONE_SHEET_IN = ["dif", "slk", "dbf", "wk1"]
 IMPRESS_IN = ["ppt", "pptx", "pptm", "ppsx", "potx", "odp", "fodp", "key", "sxi"]
 DRAW_IN = ["vsd", "vsdx", "pub", "cdr", "cmx", "wmf", "emf", "odg", "fodg", "cgm", "sxd"]
 
@@ -56,7 +61,8 @@ class LibreOffice(Engine):
     def describe(self, db):
         return [
             group(self.name, db.ids(WRITER_IN), db.ids(WRITER_OUT), "lossy", priority=0.2),
-            group(self.name, db.ids(CALC_IN), db.ids(CALC_OUT), "lossy", priority=0.2),
+            group(self.name, db.ids(CALC_IN), db.ids([f for f in CALC_OUT if f not in ("csv", "tsv")]), "lossy", priority=0.2),
+            group(self.name, db.ids(ONE_SHEET_IN), db.ids(CALC_OUT), "lossy", priority=0.2),
             group(self.name, db.ids(IMPRESS_IN), db.ids(IMPRESS_OUT), "lossy", priority=0.2),
             group(self.name, db.ids(DRAW_IN), db.ids(DRAW_OUT), "lossy", priority=0.2),
         ]
@@ -115,7 +121,7 @@ class PdfReflow(Engine):
 
 _PANDOC_READ = {
     "md": "markdown", "rst": "rst", "html": "html", "docx": "docx", "odt": "odt", "epub": "epub", "tex": "latex",
-    "org": "org", "txt": "markdown", "csv": "csv", "tsv": "tsv", "wiki": "mediawiki", "textile": "textile",
+    "org": "org", "txt": "html", "csv": "csv", "tsv": "tsv", "wiki": "mediawiki", "textile": "textile",
     "dbk": "docbook", "fb2": "fb2", "ipynb": "ipynb", "rtf": "rtf", "man": "man", "opml": "opml", "muse": "muse",
     "t2t": "t2t", "typ": "typst",
 }
@@ -125,6 +131,19 @@ _PANDOC_WRITE = {
     "ipynb": "ipynb", "rtf": "rtf", "man": "man", "adoc": "asciidoc", "pptx": "pptx", "opml": "opml", "muse": "muse",
     "typ": "typst", "texi": "texinfo", "icml": "icml",
 }
+
+
+# Text formats that can only point at a picture, so the pictures go beside the result, in a ZIP.
+_LINKS_PICTURES = {"md", "rst", "org", "tex", "adoc", "textile", "wiki", "typ"}
+
+
+def _is_sheets_page(path) -> bool:
+    """Whether an earlier step wrote several sheets as one page instead of a CSV file. An upload is never
+    called "output"."""
+    if not path.name.startswith("output."):
+        return False
+    with open(path, "rb") as fh:
+        return fh.read(15) == b"<!DOCTYPE html>"
 
 
 class Pandoc(Engine):
@@ -144,10 +163,27 @@ class Pandoc(Engine):
     def load_data(self, data):
         self.reads, self.writes = data["reads"], data["writes"]
 
+    def cwd(self, step):
+        # Pictures taken out of a document are linked relative to the result, so it's written from there.
+        return step.out
+
     def commands(self, step):
+        source, first = step.src, []
+        reader = self.reads[step.src_fmt]
+        if step.src_fmt == "csv" and _is_sheets_page(step.src):
+            reader = self.reads["html"]
+        if step.src_fmt == "txt":
+            source = step.work / "text.html"
+            first = [[PY, "-I", f"{TOOLS}/text_to_html.py", str(step.src), str(source)]]
         # --sandbox stops a document from pulling in other files through includes and images.
-        return [["pandoc", "--sandbox", "--standalone", "-f", self.reads[step.src_fmt], "-t", self.writes[step.dst_fmt],
-                 "-o", str(step.output), str(step.src)]]
+        argv = ["pandoc", "--sandbox", "--standalone", "-f", reader, "-t", self.writes[step.dst_fmt]]
+        if step.src_fmt in ("docx", "odt", "epub"):
+            # Its pictures are inside the file. Without one of these, the result links to files that aren't there.
+            if step.dst_fmt == "html":
+                argv.append("--embed-resources")
+            elif step.dst_fmt in _LINKS_PICTURES:
+                argv.append("--extract-media=.")
+        return [*first, [*argv, "-o", str(step.output), str(source)]]
 
 
 _CALIBRE_IN = ["azw3", "cbc", "cbr", "cbz", "chm", "djvu", "docx", "epub", "fb2", "html", "htmlz", "lit", "lrf", "mobi", "odt", "pdb", "pdf", "pml", "rb", "rtf", "snb", "tcr", "txt", "txtz"]
@@ -167,6 +203,8 @@ def _calibre_env(s):
 
 def _ghostscript(s):
     base = ["gs", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dQUIET"]
+    if s.src_fmt == "eps":
+        base.append("-dEPSCrop")  # the drawing's own size, not a corner of a printer page
     if s.dst_fmt in ("png", "jpg"):
         device = "png16m" if s.dst_fmt == "png" else "jpeg"
         return [*base, f"-sDEVICE={device}", "-r150", f"-sOutputFile={s.out}/page-%04d.{s.out_ext}", "-f", s.src]

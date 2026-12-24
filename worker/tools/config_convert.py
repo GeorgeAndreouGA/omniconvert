@@ -28,26 +28,51 @@ def plain(value):
     return str(value)
 
 
+# Names no real file uses: keys above the first [section], and configparser's own shared section, which
+# would otherwise copy [DEFAULT] into every other section.
+_TOP = "\x01top"
+_NO_DEFAULT = "\x01none"
+
+
+def ini_parser():
+    parser = configparser.ConfigParser(interpolation=None, strict=False, allow_no_value=True, default_section=_NO_DEFAULT)
+    parser.optionxform = str  # keep the case of names
+    return parser
+
+
+def load_ini(path):
+    with open(path, encoding="utf-8-sig") as fh:
+        text = fh.read()
+    first = next((line.strip() for line in text.splitlines() if line.strip() and line.strip()[0] not in "#;"), "")
+    parser = ini_parser()
+    parser.read_string(text if first.startswith("[") else f"[{_TOP}]\n{text}")
+    result = dict(parser[_TOP]) if parser.has_section(_TOP) else {}
+    result.update({section: dict(parser[section]) for section in parser.sections() if section != _TOP})
+    return result
+
+
 def load(path, fmt):
     if fmt == "json":
-        with open(path, encoding="utf-8") as fh:
+        with open(path, encoding="utf-8-sig") as fh:
             return json.load(fh)
     if fmt == "yaml":
         import yaml
-        with open(path, encoding="utf-8") as fh:
-            return yaml.safe_load(fh)
+        with open(path, encoding="utf-8-sig") as fh:
+            documents = list(yaml.safe_load_all(fh))
+        # A file can hold several documents, such as Kubernetes manifests. Those become a list.
+        return documents[0] if len(documents) == 1 else documents or None
     if fmt == "toml":
         with open(path, "rb") as fh:
             return tomllib.load(fh)
     if fmt == "xml":
         import xmltodict
         from defusedxml.ElementTree import parse
-        from xml.etree.ElementTree import tostring
-        return xmltodict.parse(tostring(parse(path).getroot(), encoding="unicode"))
+        parse(path)  # refuses entity bombs and outside references
+        # From the file itself: going through ElementTree would rename every prefix to ns0, ns1.
+        with open(path, "rb") as fh:
+            return xmltodict.parse(fh)
     if fmt == "ini":
-        parser = configparser.ConfigParser(interpolation=None)
-        parser.read(path, encoding="utf-8")
-        return {section: dict(parser[section]) for section in parser.sections()}
+        return load_ini(path)
     if fmt == "plist":
         with open(path, "rb") as fh:
             return plistlib.load(fh)
@@ -117,15 +142,20 @@ def save(data, path, fmt):
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(xmltodict.unparse(root, pretty=True))
     elif fmt == "ini":
-        parser = configparser.ConfigParser(interpolation=None)
+        parser = ini_parser()
         root = data if isinstance(data, dict) else {"data": {"value": json.dumps(data)}}
+        text = lambda v: json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else None if v is None else str(v)
+        top = []
         for section, values in root.items():
             if isinstance(values, dict):
-                parser[str(section)] = {str(k): json.dumps(v) if isinstance(v, (dict, list)) else str(v) for k, v in values.items()}
+                parser[str(section)] = {str(k): text(v) for k, v in values.items()}
             else:
-                parser.setdefault("DEFAULT", {})
-                parser["DEFAULT"][str(section)] = json.dumps(values) if isinstance(values, (dict, list)) else str(values)
+                # A value outside any section is written above the first one.
+                value = text(values)
+                top.append(str(section) if value is None else f"{section} = {value}".replace("\n", "\n\t"))
         with open(path, "w", encoding="utf-8") as fh:
+            if top:
+                fh.write("\n".join(top) + "\n\n")
             parser.write(fh)
     elif fmt == "plist":
         with open(path, "wb") as fh:

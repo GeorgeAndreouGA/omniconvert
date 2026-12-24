@@ -28,6 +28,7 @@ class Step:
     tmp: Path
     threads: int
     max_bytes: int
+    final_fmt: str = ""  # what the whole route is making, for a step that has to plan ahead
 
     @property
     def output(self) -> Path:
@@ -71,6 +72,10 @@ class Engine:
 
     def commands(self, step: Step) -> list[list[str]]:
         raise NotImplementedError
+
+    def cwd(self, step: Step) -> Path:
+        """The folder the commands run in."""
+        return step.work
 
 
 def group(engine: str, reads: list[str], writes: list[str], grade: str = "auto", *,

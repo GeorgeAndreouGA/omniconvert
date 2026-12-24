@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import subprocess
 
-from worker.engines.base import Engine, Simple, group
+from worker.engines.base import PY, TOOLS, Engine, Simple, group
 
 
 def _run(*args: str) -> str:
@@ -81,21 +81,25 @@ class GDAL(Engine):
         self.vector, self.raster = data["vector"], data["raster"]
 
     def env(self, step):
-        return {
+        env = {
             "CPL_TMPDIR": str(step.tmp),
             "GDAL_PAM_ENABLED": "NO",
             "GDAL_SKIP": "VRT,WMS,WMTS,WCS,GTI",
             "OGR_SKIP": "OGR_VRT,WFS,OAPIF",
-            # A lone .shp upload has no .shx beside it. This rebuilds the index from the file.
-            "SHAPE_RESTORE_SHX": "YES",
             "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
             "CPL_CURL_VERBOSE": "NO",
         }
+        # A lone .shp upload has no .shx beside it. This rebuilds the index from the file.
+        # A zipped shapefile has its own, and can't be opened at all while GDAL tries to rewrite it.
+        if step.src_fmt == "shp":
+            env["SHAPE_RESTORE_SHX"] = "YES"
+        return env
 
     def commands(self, step):
         # -if pins the input driver, so a file's contents can't choose a different one.
         if step.dst_fmt in self.vector:
-            return [["ogr2ogr", "-if", self.vector[step.src_fmt], "-f", self.vector[step.dst_fmt], str(step.output), str(step.src)]]
+            return [[PY, "-I", f"{TOOLS}/vector_convert.py", str(step.src), str(step.output), self.vector[step.src_fmt],
+                     self.vector[step.dst_fmt], str(step.tmp)]]
         return [["gdal_translate", "-if", self.raster[step.src_fmt], "-of", self.raster[step.dst_fmt], str(step.src), str(step.output)]]
 
 
@@ -136,6 +140,14 @@ class Assimp(Engine):
         return [["assimp", "export", str(step.src), str(step.output), f"-f{self.exports[step.dst_fmt]}"]]
 
 
+# SMILES and InChI say which atoms are bonded, not where they are. Written straight into a molecule
+# file, every atom lands on the same spot, so positions have to be worked out first.
+_UNPLACED = {"smi", "smy", "can", "inchi"}
+# Flat drawings, and formats that hold no positions at all.
+_DRAWINGS = {"mol", "sdf", "cdxml", "cdjson", "pcjson", "cml", "ct", "ascii"}
+_NOTATIONS = {"smi", "smy", "can", "inchi", "inchikey", "fpt", "fps", "fs", "copy", "report", "molreport"}
+
+
 class OpenBabel(Engine):
     name = "Open Babel"
     binary = "obabel"
@@ -168,7 +180,10 @@ class OpenBabel(Engine):
         self.tokens = data["tokens"]
 
     def commands(self, step):
-        return [["obabel", f"-i{self.tokens[step.src_fmt]}", str(step.src), f"-o{self.tokens[step.dst_fmt]}", "-O", str(step.output)]]
+        argv = ["obabel", f"-i{self.tokens[step.src_fmt]}", str(step.src), f"-o{self.tokens[step.dst_fmt]}", "-O", str(step.output)]
+        if step.src_fmt in _UNPLACED and step.dst_fmt not in _NOTATIONS:
+            argv.append("--gen2D" if step.dst_fmt in _DRAWINGS else "--gen3D")
+        return [argv]
 
 
 def _libredwg(s):

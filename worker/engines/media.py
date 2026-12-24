@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import subprocess
 
-from worker.engines.base import Engine, Simple, group
+from worker.engines.base import PY, TOOLS, Engine, Simple, group
 
 # Never offered, and refused even if a file's contents try to select one. Playlist-style demuxers
 # open other files named inside the input, which is the classic way to make ffmpeg read local files.
@@ -47,7 +47,14 @@ _VIDEO_OPTIONS = {
     "3gp": ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac"],
     "flv": ["-ar", "44100"],
     "swf": ["-ar", "44100"],
-    "dv": ["-s", "720x576", "-r", "25", "-pix_fmt", "yuv420p", "-ar", "48000", "-ac", "2"],
+    # DV stores sound inside every frame and stops at the first frame without any, so gaps and a
+    # soundtrack shorter than the picture are filled with silence.
+    "dv": ["-s", "720x576", "-r", "25", "-pix_fmt", "yuv420p", "-ar", "48000", "-ac", "2",
+           "-af", "aresample=async=1:first_pts=0,apad", "-shortest"],
+    # Cinepak takes only sizes in fours, and is far too slow above a console's screen size.
+    "cpk": ["-vf", "scale=trunc(min(640\\,iw)/4)*4:-4", "-ac", "2"],
+    # AV1's default speed takes minutes for every second of video.
+    "obu": ["-cpu-used", "8", "-row-mt", "1"],
     "ogv": ["-q:v", "6"],
     "wmv": ["-q:v", "4"],
     "avi": ["-q:v", "4"],
@@ -60,7 +67,23 @@ _AUDIO_OPTIONS = {
     "mp2": ["-ar", "44100"],
     "opus": ["-ar", "48000"],
     "gsm": ["-c:a", "libgsm", "-ar", "8000", "-ac", "1"],
+    # Old phone ringtones and LEGO Mindstorms sounds hold one channel, at a few sample rates.
+    "mmf": ["-ar", "44100", "-ac", "1"],
+    "rso": ["-ar", "8000", "-ac", "1"],
 }
+
+
+# Opus takes only the standard speaker layouts, so films with "5.1(side)" sound have to be renamed to one.
+_OPUS_LAYOUTS = ["-af", "aformat=channel_layouts=7.1|5.1|stereo|mono"]
+# wmav2 holds two channels at most.
+_STEREO_ONLY = {"wmv", "wma"}
+# H.264 and most other video codecs need even sizes, and screen recordings are often odd.
+_EVEN = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+# A GIF has 256 colours. ffmpeg's fixed set leaves bands and speckles, so they're chosen from the video first,
+# in a pass of their own: doing both at once would hold every frame in memory.
+_GIF_FRAMES = "fps=10,scale=min(640\\,iw):-2:flags=lanczos"
+# Plain PCM, where ffmpeg would cut 24-bit sound to 16 unless told otherwise.
+_PCM = {"wav", "aiff", "aif", "au"}
 
 
 def _run(*args: str) -> str:
@@ -188,21 +211,39 @@ class FFmpeg(Engine):
         target = step.out_ext
         output = str(step.output)
         if step.dst_fmt in self.audio_targets:
+            if target in _PCM:
+                return [[PY, "-I", f"{TOOLS}/pcm_convert.py", self.whitelist, str(step.src), output, str(step.threads)]]
             argv += ["-vn", *_AUDIO_OPTIONS.get(target, [])]
-        elif target in _VIDEO_OPTIONS:
-            argv += _VIDEO_OPTIONS[target]
+            if target in ("opus", "weba", "webm"):
+                argv += _OPUS_LAYOUTS
+            elif target in _STEREO_ONLY:
+                argv += ["-ac", "2"]
         elif target == "gif":
-            argv += ["-vf", "fps=10,scale=min(640\\,iw):-2:flags=lanczos"]
+            palette = step.work / "palette.png"
+            threads = ["-threads", str(step.threads), "-y"]
+            return [
+                [*argv, "-vf", f"{_GIF_FRAMES},palettegen=stats_mode=diff", "-frames:v", "1", "-update", "1", *threads, str(palette)],
+                [*argv, "-protocol_whitelist", "file", "-f", "image2", "-i", f"file:{palette}",
+                 "-lavfi", f"{_GIF_FRAMES}[x];[x][1:v]paletteuse", *threads, output],
+            ]
         elif target == "apng":
             argv += ["-vf", "fps=10,scale=min(640\\,iw):-2", "-plays", "0"]
         elif target in ("png", "jpg"):
             argv += ["-vf", "fps=1"]
             output = str(step.out / f"frame-%05d.{target}")
-        elif target in ("mp4", "mkv", "mov", "m4v"):
-            argv += ["-preset", "veryfast", "-pix_fmt", "yuv420p"]
-        elif target == "webm":
-            # The encoder's default speed is far too slow for a Raspberry Pi.
-            argv += ["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "5", "-b:v", "0", "-crf", "34"]
+        else:
+            if target in _VIDEO_OPTIONS:
+                argv += _VIDEO_OPTIONS[target]
+            elif target in ("mp4", "mkv", "mov", "m4v"):
+                argv += ["-preset", "veryfast", "-pix_fmt", "yuv420p"]
+            elif target == "webm":
+                # The encoder's default speed is far too slow for a Raspberry Pi.
+                argv += ["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "5", "-b:v", "0", "-crf", "34"]
+                argv += _OPUS_LAYOUTS
+            if target in _STEREO_ONLY:
+                argv += ["-ac", "2"]
+            if "-s" not in argv and "-vf" not in argv:
+                argv += ["-vf", _EVEN]
         argv += ["-threads", str(step.threads), "-y", output]
         return [argv]
 

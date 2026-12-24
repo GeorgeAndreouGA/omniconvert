@@ -47,7 +47,14 @@ ALIVE = TMP / ".alive"
 APP = Path(os.environ.get("APP_DIR", "/app"))
 SANDBOX = APP / "worker" / "sandbox_exec.py"
 DETECT = APP / "worker" / "tools" / "detect.py"
+NORMALIZE = APP / "worker" / "tools" / "normalize_text.py"
 PYTHON = "/opt/py/bin/python"
+
+# Text formats that converters expect as UTF-8, and CSV with commas. XML formats declare their own.
+TEXT_FORMATS = {"txt", "md", "rst", "org", "tex", "html", "wiki", "textile", "man", "adoc", "csv", "tsv",
+                "srt", "vtt", "ass", "ssa", "sub", "json", "jsonl", "yaml", "toml", "ini"}
+# These take the file byte for byte, whatever it holds.
+AS_UPLOADED = {"Package", "Encode", "Strings", "ExifTool", "Tika", "Archive tools"}
 
 FORMAT_ID = re.compile(r"^[a-z0-9][a-z0-9._+-]{0,31}$")
 MAX_OUTPUT_FILES = 10000
@@ -522,6 +529,9 @@ class Worker:
         current = workdir / "in" / f"input.{self.ext_of(source)}"
         os.symlink("input", current)
 
+        if source in TEXT_FORMATS and steps[0]["engine"] not in AS_UPLOADED:
+            current = self.normalize_text(job, current, source, workdir, deadline)
+
         final_files: list[Path] = []
         for index, planned in enumerate(steps):
             if job.cancel.is_set():
@@ -549,11 +559,12 @@ class Worker:
                 tmp=workdir / "tmp",
                 threads=self.config.threads,
                 max_bytes=self.config.max_output,
+                final_fmt=steps[-1]["to"],
             )
             engine.prepare(step)
             for command in engine.commands(step):
                 code, _o, stderr = self.run_sandboxed(
-                    job, [str(a) for a in command], stepdir, workdir,
+                    job, [str(a) for a in command], engine.cwd(step), workdir,
                     env=engine.env(step),
                     stdout_path=step.output if engine.stdout else None,
                     address_space=engine.address_space,
@@ -575,6 +586,18 @@ class Worker:
                 final_files = files
 
         self.deliver(job, workdir, final_files, public_route, source, deadline)
+
+    def normalize_text(self, job: Job, current: Path, source: str, workdir: Path, deadline: float) -> Path:
+        """The same file as UTF-8. The original is used if that can't be done."""
+        folder = workdir / f"text-{secrets.token_hex(8)}"
+        folder.mkdir(mode=0o700)
+        target = folder / f"input.{self.ext_of(source)}"
+        code, _out, stderr = self.run_sandboxed(job, [PYTHON, "-I", str(NORMALIZE), str(current), str(target), source],
+                                                folder, workdir, deadline=deadline)
+        if code != 0:
+            self.note_failure(job, "text normalisation", code, stderr)
+            return current
+        return target
 
     def ext_of(self, fid: str) -> str:
         fmt = self.catalog.formats.get(fid, {})
@@ -773,6 +796,12 @@ def explain_failure(engine: str, code: int, stderr: bytes) -> str:
         return "The result was too large and the conversion was stopped."
     if code in (-signal.SIGXCPU, 152):
         return "This conversion used too much processing time and was stopped."
+    # ffmpeg, asked for the sound of a silent video, is left with nothing to write.
+    if engine == "FFmpeg" and "does not contain any stream" in text and not any(f"[out#0/{kind}" in text for kind in ("gif", "apng", "image2")):
+        return "This file has no sound to convert."
+    # Calibre crashes making a Kindle book out of pages with no words on them.
+    if engine == "Calibre" and "could not find chunk for aid" in text:
+        return "No readable text was found in this file."
     if "password" in text or "encrypted" in text or "decrypt" in text:
         return "This file is password-protected. Remove the password and upload it again."
     if "no space left" in text:

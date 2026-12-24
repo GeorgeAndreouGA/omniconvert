@@ -22,6 +22,11 @@ _IM_DENY = {
 _IM_VIDEO = {"3G2", "3GP", "AVI", "FLV", "M2V", "M4V", "MKV", "MOV", "MP4", "MPEG", "MPG", "WEBM", "WMV", "APNG"}
 _IM_OK_FAMILIES = {"image", "raw", "other"}
 _DOC_LIKE = {"pdf", "ps", "eps"}
+# Sources that can be animations, and the targets that can hold one (or several pages).
+_ANIMATED = {"gif", "webp", "apng"}
+_HOLDS_FRAMES = {"gif", "webp", "apng", "tiff", "pdf", "mng"}
+# Targets with no transparency. Left alone, see-through parts come out black.
+_NO_ALPHA = {"jpg", "ppm", "pgm", "pbm"}
 
 
 class ImageMagick(Engine):
@@ -89,11 +94,48 @@ class ImageMagick(Engine):
         src_token = self.tokens.get(step.src_fmt)
         dst_token = self.tokens[step.dst_fmt]
         source = f"{src_token}:{step.src}" if src_token else str(step.src)
-        argv = ["magick", "-limit", "thread", str(step.threads), source]
-        if step.dst_fmt in _DOC_LIKE or step.dst_fmt == "jpg":
+        frames = []
+        if step.src_fmt == "psd":
+            source += "[0]"  # the picture as it looks; the rest are its layers, one by one
+        elif step.src_fmt in _ANIMATED:
+            if step.dst_fmt in _HOLDS_FRAMES:
+                frames = ["-coalesce"]  # later frames often store only what changed
+            else:
+                source += "[0]"
+        argv = ["magick", "-limit", "thread", str(step.threads)]
+        argv += [source, *frames]
+        if step.src_fmt == "xcf":
+            argv += ["-background", "none", "-flatten"]
+        if step.dst_fmt in _DOC_LIKE or step.dst_fmt in _NO_ALPHA:
             argv += ["-background", "white", "-alpha", "remove", "-alpha", "off"]
-        argv += ["-auto-orient", f"{dst_token}:{step.output}"]
+        argv += ["-auto-orient"]
+        if step.dst_fmt in ("ico", "cur"):
+            argv += ["-resize", "256x256>"]  # the largest an icon can be
+        elif step.dst_fmt == "rgf":
+            argv += ["-resize", "254x254>"]  # LEGO's picture format can't be any bigger
+        if step.final_fmt == "wmf" and step.dst_fmt == "eps":
+            # A Windows Metafile can't be a page as wide as a photo's pixels at 72 to the inch. This keeps
+            # every pixel and prints it smaller, at most 20 inches across.
+            argv += ["-units", "PixelsPerInch", "-set", "density", "%[fx:max(72,max(w,h)/20)]"]
+        argv += [f"{dst_token}:{step.output}"]
         return [argv]
+
+
+def _vips(s):
+    source, output = str(s.src), str(s.output)
+    animated = s.src_fmt in ("gif", "webp") and s.dst_fmt in ("gif", "webp")
+    if animated:
+        source += "[n=-1]"  # every frame, not only the first
+    if s.dst_fmt in _NO_ALPHA:
+        output += "[background=255]"
+    elif s.dst_fmt == "jxl" and s.final_fmt == "exr":
+        output += "[distance=0.1]"  # nearly exact, in the colour space djxl needs to write EXR
+    elif s.dst_fmt in ("jxl", "jp2"):
+        output += "[lossless=true]"  # both lose detail by default
+    if s.dst_fmt == "jp2" and s.src_fmt in ("exr", "hdr"):
+        return ["vips", "colourspace", source, output, "srgb"]  # they hold light as decimals, which JPEG 2000 can't
+    # autorot turns the pixels as the camera's orientation tag says, which most formats don't carry.
+    return ["vips", "copy" if animated else "autorot", source, output]
 
 
 def _inkscape(s):
@@ -118,7 +160,19 @@ def _heif(s):
 
 
 def _jxl(s):
-    return ["djxl", s.src, s.output] if s.src_fmt == "jxl" else ["cjxl", s.src, s.output]
+    if s.src_fmt == "jxl" and s.dst_fmt == "exr":
+        # djxl only writes EXR from JPEG XL's own colour space, so a file stored another way is redone in it.
+        picture, again = s.work / "picture.png", s.work / "again.jxl"
+        return [["djxl", s.src, picture], ["cjxl", "-d", "0.1", picture, again], ["djxl", again, s.output]]
+    if s.src_fmt == "jxl":
+        return ["djxl", s.src, s.output]
+    # djxl can only write EXR from a file in JPEG XL's own colour space, which the lossless modes don't use.
+    if s.final_fmt == "exr":
+        return ["cjxl", "--lossless_jpeg=0", "-d", "0.1", s.src, s.output]
+    # cjxl keeps a JPEG or a GIF exactly as it is, but changes other pictures to make them smaller.
+    if s.src_fmt in ("jpg", "gif"):
+        return ["cjxl", s.src, s.output]
+    return ["cjxl", "-d", "0", s.src, s.output]
 
 
 _VIPS_READ = ["png", "jpg", "webp", "tiff", "gif", "heic", "avif", "jxl", "jp2", "fits", "exr", "hdr", "ppm", "pgm", "pbm", "svg", "pdf"]
@@ -131,9 +185,12 @@ def image_engines():
         ImageMagick(),
         # libvips streams large images instead of loading them whole, which suits a Raspberry Pi.
         Simple("libvips", "vips", [
-            ([e for e in _VIPS_READ if e not in ("svg", "pdf")], _VIPS_WRITE, "auto", {"priority": 0.1}),
+            ([e for e in _VIPS_READ if e not in ("svg", "pdf", "tiff")], _VIPS_WRITE, "auto", {"priority": 0.1}),
+            # A TIFF can hold several pages, and libvips reads only the first. ImageMagick keeps them all, so
+            # libvips takes TIFF only where ImageMagick has no writer.
+            (["tiff"], ["avif", "jxl", "jp2", "fits", "hdr"], "auto", {"priority": 0.3}),
             (["svg", "pdf"], [e for e in _VIPS_WRITE], "lossy", {"priority": 0.3}),
-        ], lambda s: ["vips", "copy", s.src, s.output], env=lambda s: {"VIPS_CONCURRENCY": str(s.threads), "TMPDIR": str(s.tmp)}),
+        ], _vips, env=lambda s: {"VIPS_CONCURRENCY": str(s.threads), "TMPDIR": str(s.tmp)}),
         Simple("libheif", "heif-dec", [
             (["heic", "avif"], ["png", "jpg"], "auto"),
             (["png", "jpg"], ["heic", "avif"], "auto"),
