@@ -21,6 +21,7 @@ def main():
     with open(source, encoding="utf-8", errors="replace") as fh, open(output, "w", encoding="utf-8") as out:
         out.write('<!doctype html><html><head><meta charset="utf-8"></head><body>\n')
         paragraph = []
+        found = False
 
         def flush():
             if paragraph:
@@ -30,11 +31,15 @@ def main():
         for line in fh:
             line = line.rstrip("\r\n")
             if line.strip():
+                found = True
                 paragraph.append(line_html(line))
             else:
                 flush()
         flush()
         out.write("</body></html>\n")
+    if not found:
+        # A scanned page's text is just a page break. The result would be an empty file.
+        sys.exit(79)  # "No readable text was found in this file."
 
 
 main()

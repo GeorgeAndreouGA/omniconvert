@@ -83,6 +83,13 @@ def test_plain_text_keeps_its_lines_and_symbols(tmp_path):
     assert "<p>next</p>" in html
 
 
+def test_a_page_with_no_words_says_so(tmp_path):
+    # pandoc made an empty file from a scanned page's text, which was then reported as a failed conversion.
+    source, output = tmp_path / "in.txt", tmp_path / "out.html"
+    source.write_bytes(b"\x0c\n \n")
+    assert tool("text_to_html.py", source, output).returncode == 79
+
+
 # ---- readable strings ----
 @pytest.mark.parametrize("size", [5000, 1024 * 1024, 3 * 1024 * 1024 + 17])
 @pytest.mark.parametrize("ending", [b"", b"\n\x00"])
