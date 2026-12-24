@@ -140,6 +140,14 @@ class Assimp(Engine):
         return [["assimp", "export", str(step.src), str(step.output), f"-f{self.exports[step.dst_fmt]}"]]
 
 
+# SMILES and InChI say which atoms are bonded, not where they are. Written straight into a molecule
+# file, every atom lands on the same spot, so positions have to be worked out first.
+_UNPLACED = {"smi", "smy", "can", "inchi"}
+# Flat drawings, and formats that hold no positions at all.
+_DRAWINGS = {"mol", "sdf", "cdxml", "cdjson", "pcjson", "cml", "ct", "ascii"}
+_NOTATIONS = {"smi", "smy", "can", "inchi", "inchikey", "fpt", "fps", "fs", "copy", "report", "molreport"}
+
+
 class OpenBabel(Engine):
     name = "Open Babel"
     binary = "obabel"
@@ -172,7 +180,10 @@ class OpenBabel(Engine):
         self.tokens = data["tokens"]
 
     def commands(self, step):
-        return [["obabel", f"-i{self.tokens[step.src_fmt]}", str(step.src), f"-o{self.tokens[step.dst_fmt]}", "-O", str(step.output)]]
+        argv = ["obabel", f"-i{self.tokens[step.src_fmt]}", str(step.src), f"-o{self.tokens[step.dst_fmt]}", "-O", str(step.output)]
+        if step.src_fmt in _UNPLACED and step.dst_fmt not in _NOTATIONS:
+            argv.append("--gen2D" if step.dst_fmt in _DRAWINGS else "--gen3D")
+        return [argv]
 
 
 def _libredwg(s):

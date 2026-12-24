@@ -47,7 +47,14 @@ _VIDEO_OPTIONS = {
     "3gp": ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac"],
     "flv": ["-ar", "44100"],
     "swf": ["-ar", "44100"],
-    "dv": ["-s", "720x576", "-r", "25", "-pix_fmt", "yuv420p", "-ar", "48000", "-ac", "2"],
+    # DV stores sound inside every frame and stops at the first frame without any, so gaps and a
+    # soundtrack shorter than the picture are filled with silence.
+    "dv": ["-s", "720x576", "-r", "25", "-pix_fmt", "yuv420p", "-ar", "48000", "-ac", "2",
+           "-af", "aresample=async=1:first_pts=0,apad", "-shortest"],
+    # Cinepak takes only sizes in fours, and is far too slow above a console's screen size.
+    "cpk": ["-vf", "scale=trunc(min(640\\,iw)/4)*4:-4", "-ac", "2"],
+    # AV1's default speed takes minutes for every second of video.
+    "obu": ["-cpu-used", "8", "-row-mt", "1"],
     "ogv": ["-q:v", "6"],
     "wmv": ["-q:v", "4"],
     "avi": ["-q:v", "4"],
@@ -60,6 +67,9 @@ _AUDIO_OPTIONS = {
     "mp2": ["-ar", "44100"],
     "opus": ["-ar", "48000"],
     "gsm": ["-c:a", "libgsm", "-ar", "8000", "-ac", "1"],
+    # Old phone ringtones and LEGO Mindstorms sounds hold one channel, at a few sample rates.
+    "mmf": ["-ar", "44100", "-ac", "1"],
+    "rso": ["-ar", "8000", "-ac", "1"],
 }
 
 
@@ -232,7 +242,7 @@ class FFmpeg(Engine):
                 argv += _OPUS_LAYOUTS
             if target in _STEREO_ONLY:
                 argv += ["-ac", "2"]
-            if "-s" not in argv:
+            if "-s" not in argv and "-vf" not in argv:
                 argv += ["-vf", _EVEN]
         argv += ["-threads", str(step.threads), "-y", output]
         return [argv]

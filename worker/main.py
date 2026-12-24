@@ -796,6 +796,12 @@ def explain_failure(engine: str, code: int, stderr: bytes) -> str:
         return "The result was too large and the conversion was stopped."
     if code in (-signal.SIGXCPU, 152):
         return "This conversion used too much processing time and was stopped."
+    # ffmpeg, asked for the sound of a silent video, is left with nothing to write.
+    if engine == "FFmpeg" and "does not contain any stream" in text and not any(f"[out#0/{kind}" in text for kind in ("gif", "apng", "image2")):
+        return "This file has no sound to convert."
+    # Calibre crashes making a Kindle book out of pages with no words on them.
+    if engine == "Calibre" and "could not find chunk for aid" in text:
+        return "No readable text was found in this file."
     if "password" in text or "encrypted" in text or "decrypt" in text:
         return "This file is password-protected. Remove the password and upload it again."
     if "no space left" in text:

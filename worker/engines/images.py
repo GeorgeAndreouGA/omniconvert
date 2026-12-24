@@ -111,6 +111,12 @@ class ImageMagick(Engine):
         argv += ["-auto-orient"]
         if step.dst_fmt in ("ico", "cur"):
             argv += ["-resize", "256x256>"]  # the largest an icon can be
+        elif step.dst_fmt == "rgf":
+            argv += ["-resize", "254x254>"]  # LEGO's picture format can't be any bigger
+        if step.final_fmt == "wmf" and step.dst_fmt == "eps":
+            # A Windows Metafile can't be a page as wide as a photo's pixels at 72 to the inch. This keeps
+            # every pixel and prints it smaller, at most 20 inches across.
+            argv += ["-units", "PixelsPerInch", "-set", "density", "%[fx:max(72,max(w,h)/20)]"]
         argv += [f"{dst_token}:{step.output}"]
         return [argv]
 

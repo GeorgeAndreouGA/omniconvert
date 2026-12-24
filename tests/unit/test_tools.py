@@ -251,3 +251,74 @@ def test_a_geopackage_is_asked_about_geometry_in_ogr_sql(tmp_path):
     asked = [json.loads(line) for line in calls.read_text().splitlines()]
     made = [call for call in asked if call[0].endswith("ogr2ogr")]
     assert made and all("OGRSQL" in call and "-where" not in call for call in made)
+
+
+# ---- video, sound, drawings and molecules ----
+def commands(engine, tmp_path, source, target, final=""):
+    from worker.engines.base import Step
+
+    step = Step(src=tmp_path / f"input.{source}", src_fmt=source, dst_fmt=target, src_ext=source, out_ext=target,
+                out=tmp_path, work=tmp_path, home=tmp_path, tmp=tmp_path, threads=1, max_bytes=1, final_fmt=final)
+    return engine.commands(step)
+
+
+@pytest.mark.parametrize("target,options", [
+    ("mmf", ["-ar", "44100", "-ac", "1"]),
+    ("rso", ["-ar", "8000", "-ac", "1"]),
+])
+def test_one_channel_sound_formats(tmp_path, target, options):
+    from worker.engines.media import FFmpeg
+
+    engine = FFmpeg()
+    engine.audio_targets = {target}
+    argv = " ".join(map(str, commands(engine, tmp_path, "wav", target)[0]))
+    assert " ".join(options) in argv
+
+
+def test_video_options_that_bring_their_own_filter_are_not_overridden(tmp_path):
+    from worker.engines.media import FFmpeg
+
+    cpk = commands(FFmpeg(), tmp_path, "mp4", "cpk")[0]
+    assert cpk.count("-vf") == 1 and "/4" in cpk[cpk.index("-vf") + 1]
+    dv = commands(FFmpeg(), tmp_path, "mp4", "dv")[0]
+    assert "apad" in dv[dv.index("-af") + 1] and "-shortest" in dv
+
+
+def test_a_silent_video_is_said_to_have_no_sound():
+    from worker.main import explain_failure
+
+    silent = b"[out#0/wav @ 0x1] Output file does not contain any stream"
+    assert explain_failure("FFmpeg", 234, silent) == "This file has no sound to convert."
+    assert "sound" not in explain_failure("FFmpeg", 234, silent.replace(b"wav", b"gif"))
+
+
+@pytest.mark.parametrize("source,target,flag", [
+    ("smi", "sdf", "--gen2D"),
+    ("inchi", "xyz", "--gen3D"),
+    ("smi", "inchi", None),
+    ("mol", "xyz", None),  # already has positions, which mustn't be made up again
+])
+def test_molecules_without_positions_are_given_them(tmp_path, source, target, flag):
+    from worker.engines.technical import OpenBabel
+
+    engine = OpenBabel()
+    engine.tokens = {source: source, target: target}
+    argv = commands(engine, tmp_path, source, target)[0]
+    assert [a for a in argv if str(a).startswith("--gen")] == ([flag] if flag else [])
+
+
+def test_a_picture_for_a_metafile_gets_a_page_it_can_hold(tmp_path):
+    from worker.engines.images import ImageMagick
+
+    engine = ImageMagick()
+    engine.tokens = {"png": "PNG", "eps": "EPS", "rgf": "RGF"}
+    assert "density" in commands(engine, tmp_path, "png", "eps", final="wmf")[0]
+    assert "density" not in commands(engine, tmp_path, "png", "eps", final="emf")[0]
+    assert "254x254>" in commands(engine, tmp_path, "png", "rgf")[0]
+
+
+def test_calibre_failing_on_blank_pages_says_there_is_no_text():
+    from worker.main import explain_failure
+
+    stderr = b"ValueError: Could not find chunk for aid: b'0'"
+    assert explain_failure("Calibre", 1, stderr) == "No readable text was found in this file."
