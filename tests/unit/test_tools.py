@@ -222,3 +222,25 @@ def test_times_with_a_zone_can_go_in_a_workbook(tmp_path):
     assert [c.value.isoformat() if hasattr(c.value, "isoformat") else c.value for c in sheet[2]] == ["2026-01-05T10:00:00", '["a"]']
     assert pd.read_stata(table(tmp_path, None, "parquet", "dta", name="stata")).values.tolist() == [
         [pd.Timestamp("2026-01-05T10:00:00"), '["a"]']]
+
+
+# ---- maps ----
+def test_a_geopackage_is_asked_about_geometry_in_ogr_sql(tmp_path):
+    # -where on a GeoPackage goes to SQLite, which has no OGR_GEOMETRY, so a File Geodatabase couldn't
+    # be made from one. GDAL isn't installed here, so stand-ins record what it would have been asked.
+    calls = tmp_path / "calls"
+    layers = {"layers": [{"name": "sample", "featureCount": 1, "geometryFields": [{"type": "Point"}]}]}
+    for name in ("ogr2ogr", "ogrinfo"):
+        stand_in = tmp_path / name
+        stand_in.write_text(
+            f"#!{sys.executable}\nimport json, sys\n"
+            f"open({str(calls)!r}, 'a').write(json.dumps(sys.argv) + '\\n')\n"
+            f"if sys.argv[0].endswith('ogrinfo'):\n    print(json.dumps({layers!r}))\n")
+        stand_in.chmod(0o755)
+    done = subprocess.run([sys.executable, "-I", str(TOOLS / "vector_convert.py"), "in.gpkg", str(tmp_path / "out.gdb"),
+                           "GPKG", "OpenFileGDB", str(tmp_path)], capture_output=True, check=False, timeout=60,
+                          env={"PATH": str(tmp_path)})
+    assert done.returncode == 0, done.stderr
+    asked = [json.loads(line) for line in calls.read_text().splitlines()]
+    made = [call for call in asked if call[0].endswith("ogr2ogr")]
+    assert made and all("OGRSQL" in call and "-where" not in call for call in made)

@@ -22,6 +22,8 @@ FAMILIES = (
     ("lines", ("LINESTRING", "MULTILINESTRING")),
     ("polygons", ("POLYGON", "MULTIPOLYGON")),
 )
+# These hand -where to SQLite, which knows nothing of OGR_GEOMETRY, so they're asked in OGR's own SQL.
+SQL_BACKED = {"GPKG", "SQLite", "MBTiles"}
 GDB_TYPES = {"points": "POINT", "multipoints": "MULTIPOINT", "lines": "MULTILINESTRING", "polygons": "MULTIPOLYGON"}
 
 
@@ -29,11 +31,9 @@ def ogr2ogr(*args):
     subprocess.run(["ogr2ogr", *args], check=True, stdin=subprocess.DEVNULL)
 
 
-def describe(path, driver, where=None):
+def describe(path, driver, *options):
     """What ogrinfo says about each layer, or [] if it can't say."""
-    argv = ["ogrinfo", "-json", "-so", "-al", "-if", driver]
-    if where:
-        argv += ["-where", where]
+    argv = ["ogrinfo", "-json", "-so", "-if", driver, *(options or ["-al"])]
     done = subprocess.run([*argv, str(path)], capture_output=True, check=False, stdin=subprocess.DEVNULL, timeout=600)
     try:
         return list(json.loads(done.stdout)["layers"])
@@ -41,10 +41,10 @@ def describe(path, driver, where=None):
         return []
 
 
-def layers_of(path, driver, where=None):
+def layers_of(path, driver, *options):
     """[(name, feature count, geometry type)], or [] if ogrinfo can't say."""
     return [(layer["name"], layer.get("featureCount", 0), (layer.get("geometryFields") or [{}])[0].get("type", "None"))
-            for layer in describe(path, driver, where)]
+            for layer in describe(path, driver, *options)]
 
 
 def is_mixed(kind):
@@ -53,6 +53,22 @@ def is_mixed(kind):
 
 def where_kind(kinds):
     return "OGR_GEOMETRY IN (" + ", ".join(f"'{k}'" for k in kinds) + ")"
+
+
+def pick(driver, layer, kinds):
+    """The arguments that take one kind of geometry out of one layer. They go after the source."""
+    if driver in SQL_BACKED:
+        quoted = layer.replace("\\", "\\\\").replace('"', '\\"')
+        return ["-dialect", "OGRSQL", "-sql", f'SELECT * FROM "{quoted}" WHERE {where_kind(kinds)}']
+    return [layer, "-where", where_kind(kinds)]
+
+
+def holding(source, driver, names, kinds):
+    """The layers among these that have any geometry of these kinds."""
+    if driver in SQL_BACKED:
+        return [n for n in names if any(count for _l, count, _k in layers_of(source, driver, *pick(driver, n, kinds)))]
+    found = layers_of(source, driver, "-al", "-where", where_kind(kinds))
+    return [name for name, count, _k in found if count and name in names]
 
 
 def merge_layers(source, src_driver, names, tmp):
@@ -75,7 +91,7 @@ def merge_layers(source, src_driver, names, tmp):
     return merged
 
 
-def to_gpx(source, src_driver, target, tmp):
+def to_gpx(source, src_driver, target, tmp, names):
     """Points become waypoints, and lines and outlines become tracks."""
     split = tmp / "split.gpkg"
     wrote = False
@@ -83,23 +99,21 @@ def to_gpx(source, src_driver, target, tmp):
         ("waypoints", ("POINT", "MULTIPOINT"), ["-nlt", "POINT", "-explodecollections"]),
         ("tracks", ("LINESTRING", "MULTILINESTRING", "POLYGON", "MULTIPOLYGON"), ["-nlt", "MULTILINESTRING"]),
     ):
-        if not any(count for _n, count, _k in layers_of(source, src_driver, where_kind(kinds))):
-            continue
-        ogr2ogr("-if", src_driver, "-f", "GPKG", *(["-update"] if wrote else []), str(split), str(source),
-                "-nln", name, "-where", where_kind(kinds), *shape)
-        wrote = True
+        for index, layer in enumerate(holding(source, src_driver, names, kinds)):
+            ogr2ogr("-if", src_driver, "-f", "GPKG", *(["-update"] if wrote else []), *(["-append"] if index else []),
+                    str(split), str(source), "-nln", name, *shape, *pick(src_driver, layer, kinds))
+            wrote = True
     if not wrote:
         print("nothing here can go in a GPX file", file=sys.stderr)
         sys.exit(1)
     ogr2ogr("-f", "GPX", "-dsco", "GPX_USE_EXTENSIONS=YES", str(target), str(split))
 
 
-def split_by_kind(source, src_driver, selected):
+def split_by_kind(source, src_driver, names):
     """[(layer, new name, family, geometry types)]: one entry for each kind of geometry in each layer."""
     found = []
     for family, kinds in FAMILIES:
-        found += [(name, family, kinds) for name, count, _k in layers_of(source, src_driver, where_kind(kinds))
-                  if count and (not selected or name in selected)]
+        found += [(name, family, kinds) for name in holding(source, src_driver, names, kinds)]
     layers = [name for name, _family, _kinds in found]
     parts = []
     for name, family, kinds in found:
@@ -115,15 +129,15 @@ def to_shapefiles(source, src_driver, target, parts):
     """One shapefile for each kind of geometry, since one can't hold more than one."""
     for layer, name, _family, kinds in parts:
         ogr2ogr("-if", src_driver, "-f", "ESRI Shapefile", "-lco", "ENCODING=UTF-8", str(target.parent / f"{name}.shp"),
-                str(source), layer, "-where", where_kind(kinds))
+                str(source), *pick(src_driver, layer, kinds))
 
 
 def to_filegdb(source, src_driver, target, parts):
     """A File Geodatabase layer has one stated kind of geometry, and counts its features from 1."""
     alone = len(parts) == 1
     for index, (layer, name, family, kinds) in enumerate(parts):
-        ogr2ogr("-if", src_driver, "-f", "OpenFileGDB", *(["-update"] if index else []), str(target), str(source), layer,
-                "-nln", "map" if alone else name, "-where", where_kind(kinds), "-nlt", GDB_TYPES[family], "-unsetFid")
+        ogr2ogr("-if", src_driver, "-f", "OpenFileGDB", *(["-update"] if index else []), str(target), str(source),
+                "-nln", "map" if alone else name, "-nlt", GDB_TYPES[family], "-unsetFid", *pick(src_driver, layer, kinds))
 
 
 def main():
@@ -141,14 +155,15 @@ def main():
     if merged:
         source, src_driver, selected = merge_layers(source, src_driver, selected, tmp), "GeoJSON", []
         layers = layers_of(source, src_driver)
-    mixed = any(is_mixed(kind) for name, _count, kind in layers if not selected or name in selected)
+    present = [name for name, _count, _kind in layers if not selected or name in selected]
+    mixed = any(is_mixed(kind) for name, _count, kind in layers if name in present)
 
     parts = []
     if dst_driver == "OpenFileGDB" or (dst_driver == "ESRI Shapefile" and mixed):
-        parts = split_by_kind(source, src_driver, selected)
+        parts = split_by_kind(source, src_driver, present)
 
     if dst_driver == "GPX" and mixed:
-        to_gpx(source, src_driver, target, tmp)
+        to_gpx(source, src_driver, target, tmp, present)
     elif dst_driver == "ESRI Shapefile" and parts:
         to_shapefiles(source, src_driver, target, parts)
     elif dst_driver == "OpenFileGDB" and parts:
